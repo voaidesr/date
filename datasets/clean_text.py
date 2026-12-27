@@ -8,7 +8,9 @@ import string
 import re
 from nltk.corpus import stopwords
 from nltk.tokenize import word_tokenize
-nltk.download('stopwords')
+import nltk
+if __name__ == '__main__':
+    nltk.download('stopwords')
 
 def clean_text(text: str, rm_numbers=True, rm_punct=True, rm_stop_words=True, rm_short_words=True):
     """ Function to perform common NLP pre-processing tasks. """

@@ -4,6 +4,8 @@
 from __future__ import absolute_import, division, print_function
 
 import gc
+import time
+from pathlib import Path
 import io
 import json
 import logging
@@ -620,7 +622,7 @@ class LanguageModelingModel:
                 # to do: just viable masks
                 for mask_idx, mask_ in enumerate(masks):
 
-                    mask_['mask'] = [False for _ in mask_['mask']]
+                    mask_ = dict(mask_, mask=[False] * len(mask_['mask']))
 
                     inputs, labels, _ = mask_tokens(batch, tokenizer, masks, args, custom_mask=mask_, train=False, no_mask=True)
 
@@ -748,7 +750,7 @@ class LanguageModelingModel:
                     seq_len = np.count_nonzero(pad_labels[b_el][msk_idx]==0)
 
                     for seq_el in range(rtd_full_probs.shape[-2]):  # for every el in seq
-                        if seq_el == 0 or seq_el == rtd_full_probs.shape[-2] - 1:
+                        if seq_el == 0 or batch[b_el, seq_el] == tokenizer.sep_token_id:
                             continue
 
                         label_idx = binary_labels[b_el][msk_idx][seq_el]
@@ -770,6 +772,8 @@ class LanguageModelingModel:
                             self.current_batch_scores_pl[b_el][msk_idx][seq_el] = score_pl_val
                             score_pl_electra_2.append(score_pl_val)
 
+                    if not score_pl_electra_2:
+                        raise ValueError("Cannot score a window without content tokens")
                     scores_ne_electra_2[b_el][msk_idx] = np.mean(score_ne_electra_2)
                     scores_pl_electra_2[b_el][msk_idx] = np.mean(score_pl_electra_2)
                     scores_mp_electra_2[b_el][msk_idx] = np.mean(score_mp_electra_2)
@@ -793,7 +797,7 @@ class LanguageModelingModel:
                     score_pl_electra_2 = []
 
                     for seq_el in range(rtd_full_probs.shape[-2]):  # for every el in seq
-                        if seq_el == 0 or seq_el == rtd_full_probs.shape[-2] - 1:
+                        if seq_el == 0 or batch[b_el, seq_el] == tokenizer.sep_token_id:
                             continue
                         # score_ne_electra[seq_el] = neg_entropy(rtd_full_probs[b_el][msk_idx][seq_el][:])
                         label_idx = binary_labels[b_el][msk_idx][seq_el]
@@ -811,6 +815,8 @@ class LanguageModelingModel:
                             self.current_batch_scores_pl[b_el][msk_idx][seq_el] = score_pl_val
                             score_pl_electra_2.append(score_pl_val)
 
+                    if not score_pl_electra_2:
+                        raise ValueError("Cannot score a window without content tokens")
                     scores_ne_electra_2[b_el][msk_idx] = np.mean(score_ne_electra_2)
                     scores_pl_electra_2[b_el][msk_idx] = np.mean(score_pl_electra_2)
                     scores_mp_electra_2[b_el][msk_idx] = np.mean(score_mp_electra_2)
@@ -869,7 +875,7 @@ class LanguageModelingModel:
                                       batch_size=args.train_batch_size,
                                       sampler=train_sampler,
                                       collate_fn=collate,
-                                      num_workers=4)
+                                      num_workers=0 if self.device == "cpu" else 4)
 
         if self.extra_args['extract_repr']:
             train_sampler_repr = RandomSampler(train_dataset) if args.local_rank == -1 else DistributedSampler(train_dataset)
@@ -877,7 +883,7 @@ class LanguageModelingModel:
                                         batch_size=args.train_batch_size,
                                         sampler=train_sampler_repr,
                                         collate_fn=collate,
-                                        num_workers=4)
+                                        num_workers=0 if self.device == "cpu" else 4)
 
         if args.max_steps > 0:
             t_total = args.max_steps
@@ -1025,9 +1031,34 @@ class LanguageModelingModel:
             training_progress_scores = self._create_training_progress_scores(
                 **kwargs)
 
+        self.evaluations = []
+        started = time.monotonic()
         model.train()
         preds_total, gt_total = None, None
+        checkpoint = Path(args.output_dir).parent / "checkpoint.pt"
+        resume = None
+        if self.extra_args.get("resume") and checkpoint.exists():
+            resume = torch.load(checkpoint, map_location="cpu", weights_only=False)
+            model.load_state_dict(resume["model"])
+            optimizer.load_state_dict(resume["optimizer"])
+            scheduler.load_state_dict(resume["scheduler"])
+            model.train(resume["training"])
+            masks[:] = resume["masks"]
+            self.evaluations = resume["evaluations"]
+            global_step = self.global_step = resume["step"]
+            started -= resume["elapsed"]
+            (tr_loss, logging_loss, tr_loss_disc, logging_loss_disc,
+             tr_loss_disc_electra, logging_loss_disc_electra, tr_loss_gen,
+             logging_loss_gen, tr_acc, logging_acc) = resume["losses"]
+            epoch_number = resume["epoch"]
+            self.current_epoch = epoch_number
+            logger.info("Resuming after step %d", global_step)
         for current_epoch in train_iterator:
+            if current_epoch < epoch_number:
+                continue
+            if resume:
+                torch.set_rng_state(resume["epoch_rng"])
+            epoch_rng = torch.get_rng_state()
             if isinstance(train_dataloader, DataLoader) and isinstance(train_dataloader.sampler, DistributedSampler):
                 train_dataloader.sampler.set_epoch(current_epoch)
             if epochs_trained > 0:
@@ -1035,6 +1066,16 @@ class LanguageModelingModel:
                 continue
 
             for step, batch in enumerate(tqdm(train_dataloader, desc=f"iteration{global_step}", disable=args.silent)):
+                if resume:
+                    # Replay sampler order, then restore RNGs before the next update.
+                    if step < resume["batch"]:
+                        continue
+                    torch.set_rng_state(resume["torch"])
+                    if resume["cuda"] is not None:
+                        torch.cuda.set_rng_state_all(resume["cuda"])
+                    random.setstate(resume["python"])
+                    np.random.set_state(resume["numpy"])
+                    resume = None
                 if steps_trained_in_current_epoch > 0:
                     steps_trained_in_current_epoch -= 1
                     continue
@@ -1267,9 +1308,38 @@ class LanguageModelingModel:
                             tb_writer.add_scalar("anomaly/{}".format(key),
                                                  value, global_step)
 
+                if global_step == 1 or global_step % self.extra_args["evaluate_during_training_steps_anomaly"] == 0:
+                    logger.info("DATE step=%d seconds=%.2f loss=%.6f metrics=%s",
+                                global_step, time.monotonic() - started, tr_loss / global_step, result_docs)
+                    self.evaluations.append(dict(step=global_step, seconds=time.monotonic() - started,
+                                                 loss=tr_loss / global_step, **result_docs))
+
+                if self.extra_args.get("checkpoint") and (
+                        global_step % 500 == 0 or step + 1 == len(train_dataloader)):
+                    state = dict(model=model.state_dict(), optimizer=optimizer.state_dict(),
+                                 scheduler=scheduler.state_dict(), training=model.training,
+                                 masks=masks, evaluations=self.evaluations, step=global_step,
+                                 epoch=current_epoch, batch=step + 1, epoch_rng=epoch_rng,
+                                 torch=torch.get_rng_state(), python=random.getstate(),
+                                 numpy=np.random.get_state(), elapsed=time.monotonic() - started,
+                                 cuda=torch.cuda.get_rng_state_all() if self.device != "cpu" else None,
+                                 losses=(tr_loss, logging_loss, tr_loss_disc, logging_loss_disc,
+                                         tr_loss_disc_electra, logging_loss_disc_electra,
+                                         tr_loss_gen, logging_loss_gen, tr_acc, logging_acc))
+                    temporary = checkpoint.with_suffix(".tmp")
+                    torch.save(state, temporary)
+                    temporary.replace(checkpoint)
+
                 if args.max_steps > 0 and global_step > args.max_steps:
                     return global_step, tr_loss / global_step
 
+            if resume:
+                torch.set_rng_state(resume["torch"])
+                random.setstate(resume["python"])
+                np.random.set_state(resume["numpy"])
+                if resume["cuda"] is not None:
+                    torch.cuda.set_rng_state_all(resume["cuda"])
+                resume = None
             epoch_number += 1
             self.current_epoch = epoch_number
 
@@ -1367,10 +1437,10 @@ class LanguageModelingModel:
             anomaly_results[name]['pred_inlier_idx'] = np.argwhere(anomaly_results[name]['pred_scores'] > cutoff)  # idx-all
             anomaly_results[name]['pred_outlier_idx'] = np.argwhere(anomaly_results[name]['pred_scores'] <= cutoff)  # idx-all
 
-            anomaly_results[name]['fp_idx'] = anomaly_results[name]['pred_inlier_idx'][anomaly_results[name]['pred_inlier_idx'] > self.inlier_len]  #idx-all
-            anomaly_results[name]['tp_idx'] = anomaly_results[name]['pred_inlier_idx'][anomaly_results[name]['pred_inlier_idx'] <= self.inlier_len]  #idx-all
-            anomaly_results[name]['fn_idx'] = anomaly_results[name]['pred_outlier_idx'][anomaly_results[name]['pred_outlier_idx'] <= self.inlier_len]  #idx-all
-            anomaly_results[name]['tn_idx'] = anomaly_results[name]['pred_outlier_idx'][anomaly_results[name]['pred_outlier_idx'] > self.inlier_len]  #idx-all
+            anomaly_results[name]['fp_idx'] = anomaly_results[name]['pred_inlier_idx'][anomaly_results[name]['pred_inlier_idx'] >= self.inlier_len]  #idx-all
+            anomaly_results[name]['tp_idx'] = anomaly_results[name]['pred_inlier_idx'][anomaly_results[name]['pred_inlier_idx'] < self.inlier_len]  #idx-all
+            anomaly_results[name]['fn_idx'] = anomaly_results[name]['pred_outlier_idx'][anomaly_results[name]['pred_outlier_idx'] < self.inlier_len]  #idx-all
+            anomaly_results[name]['tn_idx'] = anomaly_results[name]['pred_outlier_idx'][anomaly_results[name]['pred_outlier_idx'] >= self.inlier_len]  #idx-all
 
             anomaly_results[name]['fp_scores'] = anomaly_results[name]['pred_scores'][anomaly_results[name]['fp_idx']]  # values-all
             anomaly_results[name]['fn_scores'] = anomaly_results[name]['pred_scores'][anomaly_results[name]['fn_idx']]  # values-all
@@ -1503,7 +1573,7 @@ class LanguageModelingModel:
                                 padding_value=tokenizer.pad_token_id)
 
         eval_bs = self.extra_args["anomaly_batch_size"]
-        num_workers = 4
+        num_workers = 0 if self.device == "cpu" else 4
 
         eval_outlier_sampler = SequentialSampler(eval_outlier_dataset)
         eval_outlier_dataloader = DataLoader(eval_outlier_dataset,
@@ -1648,11 +1718,15 @@ class LanguageModelingModel:
         args = self.args
         special_tokens_count = 2
 
-        with torch.no_grad():
-            result = self.evaluate_anomaly_docs(eval_doc_dataset,
-                                                eval_doc_dataset_outliers,
-                                                global_step=global_step,
-                                                **kwargs)
+        training = self.model.training
+        try:
+            with torch.no_grad():
+                result = self.evaluate_anomaly_docs(eval_doc_dataset,
+                                                    eval_doc_dataset_outliers,
+                                                    global_step=global_step,
+                                                    **kwargs)
+        finally:
+            self.model.train(training)
 
         self.results.update(result)
 
@@ -1731,7 +1805,7 @@ class LanguageModelingModel:
                                      sampler=eval_sampler,
                                      batch_size=args.eval_batch_size,
                                      collate_fn=collate,
-                                     num_workers=4)
+                                     num_workers=0 if self.device == "cpu" else 4)
 
         if args.n_gpu > 1:
             model = torch.nn.DataParallel(model)
@@ -1920,7 +1994,7 @@ class LanguageModelingModel:
                                      sampler=eval_sampler,
                                      batch_size=args.eval_batch_size,
                                      collate_fn=collate,
-                                     num_workers=4)
+                                     num_workers=0 if self.device == "cpu" else 4)
 
         if args.n_gpu > 1:
             model = torch.nn.DataParallel(model)

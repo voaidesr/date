@@ -417,6 +417,8 @@ def mask_tokens(batch: torch.Tensor, tokenizer: PreTrainedTokenizer, masks_, arg
 
         labels[~masked_indices] = -100  # We only compute loss on masked tokens
 
+    masked_indices &= ~torch.tensor(special_tokens_mask, dtype=torch.bool)
+    labels[~masked_indices] = -100
     indices_replaced = torch.bernoulli(torch.full(labels.shape, 1.)).bool() & masked_indices
 
     pad_idx = np.nonzero(inputs.numpy() == PAD_VALUE)

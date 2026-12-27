@@ -6,13 +6,13 @@ no_of_masks = 100
 generated_masks = 0
 perc_of_els = 0.5
 
-def mask_random_els(mask, perc_of_els=0.5):
+def mask_random_els(mask, perc_of_els=0.5, rng=None):
     from random import randint
     total_els = len(mask)
     masked_els = int(total_els*perc_of_els)
     already_masked = 0
     while(already_masked != masked_els):
-        mask_idx = randint(0, total_els-1)
+        mask_idx = (rng.randint if rng else randint)(0, total_els-1)
         if(mask[mask_idx] == True):
             continue
         else:
@@ -32,43 +32,53 @@ def mask_exists(mask, mask_list):
     return False
 
 
-while(generated_masks != no_of_masks):
-    mask = [False for _ in range(sample_len)]
-    mask = mask_random_els(mask, perc_of_els)
+def generate(length, count, fraction, rng):
+    patterns = []
+    while len(patterns) < count:
+        mask = mask_random_els([False] * length, fraction, rng)
+        if mask not in patterns:
+            patterns.append(mask)
+    return [{"mask": mask, "label": i} for i, mask in enumerate(patterns)]
 
-    if(not mask_exists(mask, mask_list)):
-        mask_list.append(mask)
-        generated_masks += 1
-    else:
-        print('Found a dupe')
-print('done')
 
-def common_elements(list1, list2):
-    common = 0
+if __name__ == "__main__":
+    while(generated_masks != no_of_masks):
+        mask = [False for _ in range(sample_len)]
+        mask = mask_random_els(mask, perc_of_els)
 
-    for el1, el2 in zip(list1, list2):
-        if el1==el2:
-            common += 1
-    return common
+        if(not mask_exists(mask, mask_list)):
+            mask_list.append(mask)
+            generated_masks += 1
+        else:
+            print('Found a dupe')
+    print('done')
 
-def check_for_duplicates(list_of_lists):
-    max_common = len(list_of_lists[0])
-    no_of_commons = 0
-    print('MAX COMMON:', max_common)
-    for idx1 in range(len(list_of_lists)):
-        for idx2 in range(idx1+1, len(list_of_lists)):
-            total_common = common_elements(list_of_lists[idx1], list_of_lists[idx2])
-            if  total_common == max_common:
-                print('COMMON: ', idx1, idx2)
-                no_of_commons += 1
+    def common_elements(list1, list2):
+        common = 0
 
-    print('TOTAL IDENTICAL:', no_of_commons)
+        for el1, el2 in zip(list1, list2):
+            if el1==el2:
+                common += 1
+        return common
 
-check_for_duplicates(mask_list)
+    def check_for_duplicates(list_of_lists):
+        max_common = len(list_of_lists[0])
+        no_of_commons = 0
+        print('MAX COMMON:', max_common)
+        for idx1 in range(len(list_of_lists)):
+            for idx2 in range(idx1+1, len(list_of_lists)):
+                total_common = common_elements(list_of_lists[idx1], list_of_lists[idx2])
+                if  total_common == max_common:
+                    print('COMMON: ', idx1, idx2)
+                    no_of_commons += 1
 
-pseudo_labels = []
-for label, mask in enumerate(mask_list):
-    pseudo_labels.append({'mask': mask, 'label': label})
+        print('TOTAL IDENTICAL:', no_of_commons)
 
-pkl.dump(pseudo_labels, open(f'./mask.pkl', 'wb'))
+    check_for_duplicates(mask_list)
+
+    pseudo_labels = []
+    for label, mask in enumerate(mask_list):
+        pseudo_labels.append({'mask': mask, 'label': label})
+
+    pkl.dump(pseudo_labels, open(f'./mask.pkl', 'wb'))
 

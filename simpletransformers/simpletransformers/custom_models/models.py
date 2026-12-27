@@ -631,6 +631,8 @@ class ElectraForLanguageModelingModel(PreTrainedModel):
 
     def forward(self, inputs, masked_lm_labels, attention_mask=None, token_type_ids=None, replace_tokens=True):
         d_inputs = inputs.clone()
+        if attention_mask is None:
+            attention_mask = inputs.ne(self.discriminator_model.config.pad_token_id)
 
         if replace_tokens:
             g_out = self.generator_model(
@@ -645,7 +647,7 @@ class ElectraForLanguageModelingModel(PreTrainedModel):
 
             if self.random_generator:
                 sampled_tokens = torch.randint(5, self.vocab_size-1, sampled_tokens.shape)
-                sampled_tokens = sampled_tokens.cuda()
+                sampled_tokens = sampled_tokens.to(inputs.device)
 
             # labels have a -100 value to mask out loss from unchanged tokens.
             mask = masked_lm_labels.ne(-100)
