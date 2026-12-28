@@ -1,11 +1,14 @@
-#%%
 import argparse
+import pandas as pd
+from time import monotonic
+import random
+from pathlib import Path
+from create_masks import generate
 import logging
 import os
 import pickle as pkl
-import sys
+import signal
 from datetime import datetime
-from tqdm import tqdm
 
 from simpletransformers.language_modeling import LanguageModelingModel
 
@@ -56,7 +59,18 @@ parser.add_argument('--mlm_lr_ratio', type=float, default=1)
 parser.add_argument('--contamination', type=float, default=0)
 parser.add_argument('--dump_histogram', type=float, default=0)
 
+parser.add_argument("--dataset", choices=["ag", "20ng"], default="ag")
+parser.add_argument("--seed", type=int, default=42)
+parser.add_argument("--output", default="runs")
+parser.add_argument("--steps", type=int, default=-1)
+parser.add_argument("--smoke", action="store_true")
+parser.add_argument("--cpu", action="store_true")
+parser.add_argument("--resume", action="store_true")
 args = parser.parse_args()
+if args.seed < 1 or args.seed >= 2**32:
+    parser.error("seed must be between 1 and 4294967295")
+if args.dataset == "20ng":
+    args.seq_len, args.masks, args.mask_prob = 498, 25, 25
 subset = args.subset
 disc_hid_layers = args.disc_hid_layers
 disc_hid_size = args.disc_hid_size
@@ -93,21 +107,19 @@ mlm_lr_ratio = args.mlm_lr_ratio
 contamination = args.contamination
 dump_histogram = args.dump_histogram
 
-masks_ = pkl.load(open('./pseudo_labels128_p50.pkl', 'rb'))
-
-print('Using subset ', subset)
-
-if subset == 1:
-    subset = ['business']
-elif subset == 2:
-    subset = ['sci']
-elif subset == 3:
-    subset = ['sports']
-elif subset == 4:
-    subset = ['world']
+classes = ["business", "sci", "sports", "world"] if args.dataset == "ag" else [
+    "comp", "rec", "sci", "misc", "pol", "rel"]
+if not 1 <= subset <= len(classes):
+    parser.error("invalid subset")
+subset = [classes[subset - 1]]
+if args.dataset == "ag":
+    with open(Path(__file__).with_name("pseudo_labels128_p50.pkl"), "rb") as fp:
+        masks_ = pkl.load(fp)
+else:
+    masks_ = generate(seq_len, masks, mask_prob / 100, random.Random(42))
 
 def run_exps():
-    logging.basicConfig(level=logging.INFO)
+    logging.basicConfig(level=logging.WARNING)
     transformers_logger = logging.getLogger("transformers")
     transformers_logger.setLevel(logging.WARNING)
 
@@ -131,28 +143,27 @@ def run_exps():
     else:
         run_name = f'{subset[0]}_slen{seq_len}_wd{weight_decay}_mlr{max_lr}_minlr{min_lr}_msk{masks}_p{mask_prob}_dl{disc_hid_layers}_sz{disc_hid_size}_gl{gen_hid_layers}_sz{gen_hid_size}_rgen{random_generator}_drop{disc_drop}_w{rtd_loss_weight}_{rmd_loss_weight}_{mlm_loss_weight}_replace{replace_tokens}_mlmr{mlm_lr_ratio}_{date_time}_cont{contamination}'
 
-    print(f'RUN: {run_name}')
-
     train_args = {
         "fp16": False,
         "use_multiprocessing": False,
         "reprocess_input_data": False,
         "overwrite_output_dir": True,
         "num_train_epochs": 20,
+        "max_steps": args.steps,
         "save_eval_checkpoints": False,
         "save_model_every_epoch": False,
         "learning_rate": max_lr,
         "warmup_steps": warmup,
-        "train_batch_size": train_batch_size,  #was 32
-        "eval_batch_size": eval_batch_size,  #was 32
+        "train_batch_size": train_batch_size,
+        "eval_batch_size": eval_batch_size,
         "gradient_accumulation_steps": 1,
         "block_size": seq_len + 2,
         "max_seq_length": seq_len + 2,
         "dataset_type": "simple",
         "logging_steps": 500,
         "evaluate_during_training": True,
-        "evaluate_during_training_steps": 500,  #was 500
-        "evaluate_during_training_steps_anomaly": eval_anomaly,  #was 500
+        "evaluate_during_training_steps": 500,
+        "evaluate_during_training_steps_anomaly": eval_anomaly,
         "anomaly_batch_size": anomaly_batch_size,
         "evaluate_during_training_verbose": True,
         "use_cached_eval_features": True,
@@ -171,10 +182,6 @@ def run_exps():
         "extract_scores": 1,
         "subset_name": subset[0],
         "extract_repr": 0,
-        # "vanilla_electra": {
-        #     "no_masks": masks,
-        # },
-        # "vanilla_electra": False,
         "train_document": True,
         "tokenizer_name": "bert-base-uncased",
         "tensorboard_dir": f'{tensorboard_dir}/{exp_prefix}/{run_name}',
@@ -197,31 +204,62 @@ def run_exps():
         "mlm_lr_ratio": mlm_lr_ratio,
     }
 
-    for subset_r in tqdm(subset):
-        print('-' * 10, '\n', f'SUBSET: {subset_r}', '-' * 10)
+    for subset_r in subset:
 
         now = datetime.now()
         time = now.strftime("%H:%M:%S")
         date_time = now.strftime("%m%d%Y_%H%M%S")
 
         if preprocessed:
-            train_file = f"./datasets/ag_od/train/{subset_r}.txt"
-            test_file = f"./datasets/ag_od/test/{subset_r}.txt"
-            outlier_file = f"./datasets/ag_od/test/{subset_r}-outliers.txt"
+            train_file = f"./datasets/{args.dataset}_od/train/{subset_r}.txt"
+            test_file = f"./datasets/{args.dataset}_od/test/{subset_r}.txt"
+            outlier_file = f"./datasets/{args.dataset}_od/test/{subset_r}-outliers.txt"
         if contamination != 0:
-            train_file = f"./datasets/ag_od/train/{subset_r}-contaminated/{subset_r}_c{int(contamination)}.txt"
+            train_file = f"./datasets/{args.dataset}_od/train/{subset_r}-contaminated/{subset_r}_c{int(contamination)}.txt"
 
+        mode = "smoke" if args.smoke else "full" if args.steps < 1 else f"steps-{args.steps}"
+        root = Path(args.output) / mode / args.dataset / subset_r / str(args.seed)
+        root.mkdir(parents=True, exist_ok=True)
+        train_args.update(checkpoint=True, resume=args.resume, manual_seed=args.seed, output_dir=str(root / "model"),
+                          silent=True, tensorboard_dir=None, extract_scores=0,
+                          tokenizer_name="datasets/bert-base-uncased")
+        if args.smoke:
+            train_args.update(max_steps=2, logging_steps=1)
+            for source, name in [(train_file, "train"), (test_file, "test"), (outlier_file, "outliers")]:
+                with open(source) as fp:
+                    lines = [line for line in fp if line.strip()][:32 if name == "train" else 4]
+                (root / name).write_text("".join(lines))
+            train_file, test_file, outlier_file = map(str, (root / "train", root / "test", root / "outliers"))
+
+        started = monotonic()
         model = LanguageModelingModel("electra",
                                       None,
                                       masks=masks_,
                                       args=train_args,
                                       train_files=train_file,
-                                      use_cuda=True)
+                                      use_cuda=not args.cpu)
 
+        # Finish the current update before saving an interrupt checkpoint.
+        def stop(signum, frame):
+            model.stop_requested = True
+
+        signal.signal(signal.SIGINT, stop)
         model.train_model_anomaly(train_file,
                                   eval_file=test_file,
                                   eval_file_outlier=outlier_file,
+                                  show_running_loss=False,
                                   sched_params=sched_params)
+        elapsed = monotonic() - started
+        history = pd.DataFrame(model.evaluations)
+        final = history.tail(1).copy()
+        final["dataset"] = args.dataset
+        final["normal"] = subset_r
+        final["seed"] = args.seed
+        final["total_seconds"] = elapsed
+        final["training_steps"] = model.global_step
+        final.to_csv(root / "result.tmp", index=False)
+        (root / "result.tmp").replace(root / "result.csv")
+        print(f"Completed {subset_r} in {elapsed:.1f}s. Last evaluation at step {final.step.iloc[0]}.")
 
 
 run_exps()

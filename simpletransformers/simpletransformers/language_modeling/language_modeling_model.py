@@ -4,6 +4,8 @@
 from __future__ import absolute_import, division, print_function
 
 import gc
+import time
+from pathlib import Path
 import io
 import json
 import logging
@@ -860,7 +862,8 @@ class LanguageModelingModel:
                                 batch_first=True,
                                 padding_value=tokenizer.pad_token_id)
 
-        if self.is_world_master():
+        tb_writer = None
+        if self.is_world_master() and args.tensorboard_dir:
             tb_writer = SummaryWriter(logdir=args.tensorboard_dir)
             self.tb_writer = tb_writer
 
@@ -869,7 +872,7 @@ class LanguageModelingModel:
                                       batch_size=args.train_batch_size,
                                       sampler=train_sampler,
                                       collate_fn=collate,
-                                      num_workers=4)
+                                      num_workers=0 if self.device == "cpu" else 4)
 
         if self.extra_args['extract_repr']:
             train_sampler_repr = RandomSampler(train_dataset) if args.local_rank == -1 else DistributedSampler(train_dataset)
@@ -877,7 +880,7 @@ class LanguageModelingModel:
                                         batch_size=args.train_batch_size,
                                         sampler=train_sampler_repr,
                                         collate_fn=collate,
-                                        num_workers=4)
+                                        num_workers=0 if self.device == "cpu" else 4)
 
         if args.max_steps > 0:
             t_total = args.max_steps
@@ -969,13 +972,16 @@ class LanguageModelingModel:
 
         assert (pytorch_total_params == optimizer_total_params)
 
-        tb_writer.add_text(f'total-params', str(pytorch_total_params), 0)
+        if tb_writer:
+            tb_writer.add_text(f'total-params', str(pytorch_total_params), 0)
         logger.info(f' TOTAL PARAMETERS: {pytorch_total_params}')
 
-        tb_writer.add_text(f'tokenizer-len', str(len(self.tokenizer)), 0)
+        if tb_writer:
+            tb_writer.add_text(f'tokenizer-len', str(len(self.tokenizer)), 0)
         logger.info(f' TOKENIZER LEN: {len(self.tokenizer)}')
 
-        tb_writer.add_text(f'args', str(self.extra_args))
+        if tb_writer:
+            tb_writer.add_text(f'args', str(self.extra_args))
 
         if sched_params is not None:
             if sched_params['sched_name'] == 'plateau':
@@ -1025,9 +1031,36 @@ class LanguageModelingModel:
             training_progress_scores = self._create_training_progress_scores(
                 **kwargs)
 
+        self.evaluations = []
+        started = time.monotonic()
         model.train()
         preds_total, gt_total = None, None
+        checkpoint = Path(args.output_dir).parent / "checkpoint.pt"
+        resume = None
+        if self.extra_args.get("resume") and checkpoint.exists():
+            resume = torch.load(checkpoint, map_location="cpu", weights_only=False)
+            model.load_state_dict(resume["model"])
+            optimizer.load_state_dict(resume["optimizer"])
+            scheduler.load_state_dict(resume["scheduler"])
+            model.train(resume["training"])
+            masks[:] = resume["masks"]
+            self.evaluations = resume["evaluations"]
+            global_step = self.global_step = resume["step"]
+            started -= resume["elapsed"]
+            (tr_loss, logging_loss, tr_loss_disc, logging_loss_disc,
+             tr_loss_disc_electra, logging_loss_disc_electra, tr_loss_gen,
+             logging_loss_gen, tr_acc, logging_acc) = resume["losses"]
+            epoch_number = resume["epoch"]
+            self.current_epoch = epoch_number
+            print(f"Resuming after step {global_step}", flush=True)
+            if global_step >= t_total:
+                return global_step, tr_loss / global_step
         for current_epoch in train_iterator:
+            if current_epoch < epoch_number:
+                continue
+            if resume:
+                torch.set_rng_state(resume["epoch_rng"])
+            epoch_rng = torch.get_rng_state()
             if isinstance(train_dataloader, DataLoader) and isinstance(train_dataloader.sampler, DistributedSampler):
                 train_dataloader.sampler.set_epoch(current_epoch)
             if epochs_trained > 0:
@@ -1035,6 +1068,16 @@ class LanguageModelingModel:
                 continue
 
             for step, batch in enumerate(tqdm(train_dataloader, desc=f"iteration{global_step}", disable=args.silent)):
+                if resume:
+                    # Replay sampler order, then restore RNGs before the next update.
+                    if step < resume["batch"]:
+                        continue
+                    torch.set_rng_state(resume["torch"])
+                    if resume["cuda"] is not None:
+                        torch.cuda.set_rng_state_all(resume["cuda"])
+                    random.setstate(resume["python"])
+                    np.random.set_state(resume["numpy"])
+                    resume = None
                 if steps_trained_in_current_epoch > 0:
                     steps_trained_in_current_epoch -= 1
                     continue
@@ -1151,7 +1194,7 @@ class LanguageModelingModel:
                 self.global_step = global_step
 
                 if args.logging_steps > 0 and global_step % args.logging_steps == 0:
-                    if "plot_conf_mtx" in self.extra_args:
+                    if tb_writer and "plot_conf_mtx" in self.extra_args:
                         if self.extra_args['plot_conf_mtx']:
                             cm = sklearn.metrics.confusion_matrix(
                                 gt_total, preds_total)
@@ -1164,7 +1207,7 @@ class LanguageModelingModel:
 
                     preds_total, gt_total = None, None
 
-                    if self.is_world_master():
+                    if tb_writer:
                         tb_writer.add_scalar("train/lr", sched_lr, global_step)
                         tb_writer.add_scalar("train/loss", (tr_loss - logging_loss) / args.logging_steps, global_step)
                         if not ("vanilla_electra" in self.extra_args and self.extra_args["vanilla_electra"] != False):
@@ -1193,10 +1236,14 @@ class LanguageModelingModel:
                         **kwargs,
                     )
 
-                    if self.is_world_master():
+                    if tb_writer:
                         for key, value in results.items():
                             tb_writer.add_scalar("eval/{}".format(key), value,
                                                  global_step)
+
+                if global_step == 1 or global_step % 100 == 0:
+                    print(f"Step {global_step}/{t_total} | loss {loss.item():.4f} | "
+                          f"{time.monotonic() - started:.1f}s", flush=True)
 
                 if global_step == 1:
                     logger.info('EVAL AT STEP 0')
@@ -1206,13 +1253,16 @@ class LanguageModelingModel:
                             global_step=global_step,
                             **kwargs,
                         )
-                    if self.is_world_master():
+                    if tb_writer:
                         for key, value in result_docs.items():
                             tb_writer.add_scalar("anomaly/{}".format(key),
                                                  value, global_step)
 
 
-                if args.evaluate_during_training and (args.evaluate_during_training_steps > 0 and global_step >= self.extra_args['eval_anomaly_after'] and global_step % self.extra_args["evaluate_during_training_steps_anomaly"] == 0):
+                evaluate = (global_step == t_total or
+                            global_step % self.extra_args["evaluate_during_training_steps_anomaly"] == 0)
+                if (args.evaluate_during_training and args.evaluate_during_training_steps > 0
+                        and global_step >= self.extra_args["eval_anomaly_after"] and global_step > 1 and evaluate):
 
                     logger.info(' EVALUATING ANOMALIES (DOCS) [in-epoch]')
                     if "dump_histogram_epochs" in self.extra_args:
@@ -1262,19 +1312,54 @@ class LanguageModelingModel:
                                 logger.info(f'{self.extra_args["subset_name"]}_inliers_step{self.global_step}.pkl')
                                 logger.info(f'{self.extra_args["subset_name"]}_outliers_step{self.global_step}.pkl')
 
-                    if self.is_world_master():
+                    if tb_writer:
                         for key, value in result_docs.items():
                             tb_writer.add_scalar("anomaly/{}".format(key),
                                                  value, global_step)
 
-                if args.max_steps > 0 and global_step > args.max_steps:
+                if global_step == 1 or evaluate:
+                    print(f"Step {global_step} | PL_RTD AUROC {result_docs['PL_RTD/roc_auc']:.2%} | "
+                          f"AUPR-in {result_docs['PL_RTD/pr_auc_in']:.2%} | "
+                          f"AUPR-out {result_docs['PL_RTD/pr_auc_out']:.2%}", flush=True)
+                    self.evaluations.append(dict(step=global_step, seconds=time.monotonic() - started,
+                                                 loss=tr_loss / global_step, **result_docs))
+
+                    if self.extra_args.get("checkpoint"):
+                        history = checkpoint.with_name("evaluations.csv")
+                        pd.DataFrame(self.evaluations).to_csv(history.with_suffix(".tmp"), index=False)
+                        history.with_suffix(".tmp").replace(history)
+
+                stopping = getattr(self, "stop_requested", False)
+                if self.extra_args.get("checkpoint") and (
+                        stopping or global_step == 1 or evaluate or step + 1 == len(train_dataloader)):
+                    state = dict(model=model.state_dict(), optimizer=optimizer.state_dict(),
+                                 scheduler=scheduler.state_dict(), training=model.training,
+                                 masks=masks, evaluations=self.evaluations, step=global_step,
+                                 epoch=current_epoch, batch=step + 1, epoch_rng=epoch_rng,
+                                 torch=torch.get_rng_state(), python=random.getstate(),
+                                 numpy=np.random.get_state(), elapsed=time.monotonic() - started,
+                                 cuda=torch.cuda.get_rng_state_all() if self.device != "cpu" else None,
+                                 losses=(tr_loss, logging_loss, tr_loss_disc, logging_loss_disc,
+                                         tr_loss_disc_electra, logging_loss_disc_electra,
+                                         tr_loss_gen, logging_loss_gen, tr_acc, logging_acc))
+                    temporary = checkpoint.with_suffix(".tmp")
+                    torch.save(state, temporary)
+                    temporary.replace(checkpoint)
+
+                if stopping:
+                    raise SystemExit(130)
+                if global_step >= t_total:
                     return global_step, tr_loss / global_step
 
+            if resume:
+                torch.set_rng_state(resume["torch"])
+                random.setstate(resume["python"])
+                np.random.set_state(resume["numpy"])
+                if resume["cuda"] is not None:
+                    torch.cuda.set_rng_state_all(resume["cuda"])
+                resume = None
             epoch_number += 1
             self.current_epoch = epoch_number
-
-            if args.max_steps > 0 and global_step > args.max_steps:
-                return global_step, tr_loss / global_step
 
         return global_step, tr_loss / global_step
 
@@ -1303,7 +1388,7 @@ class LanguageModelingModel:
 
         self.dataset_scores_pl_electra = []
 
-        for batch in tqdm(dataloader, desc=tqdm_name):
+        for batch in tqdm(dataloader, desc=tqdm_name, disable=self.args.silent):
             if first == True:
                 if not ("vanilla_electra" in self.extra_args and self.extra_args["vanilla_electra"] != False):
                     scores_pl, scores_mp, scores_ne, scores_pl_electra_2, scores_mp_electra_2, scores_ne_electra_2, repr_list = self.test_anomaly(batch.long())
@@ -1503,7 +1588,7 @@ class LanguageModelingModel:
                                 padding_value=tokenizer.pad_token_id)
 
         eval_bs = self.extra_args["anomaly_batch_size"]
-        num_workers = 4
+        num_workers = 0 if self.device == "cpu" else 4
 
         eval_outlier_sampler = SequentialSampler(eval_outlier_dataset)
         eval_outlier_dataloader = DataLoader(eval_outlier_dataset,
@@ -1628,7 +1713,8 @@ class LanguageModelingModel:
             }
 
         if not ("vanilla_electra" in self.extra_args and self.extra_args["vanilla_electra"] != False):
-            self.get_text_samples(anomaly_results_cutoff) #inlier, then anomaly
+            if args.tensorboard_dir or self.extra_args["extract_scores"]:
+                self.get_text_samples(anomaly_results_cutoff) #inlier, then anomaly
 
         return results
 
@@ -1693,10 +1779,11 @@ class LanguageModelingModel:
         roc_auc, pr_auc_norm, pr_auc_anom, cutoff = get_metrics(gt, preds)
         real_preds = (roc_auc, pr_auc_norm, pr_auc_anom)
 
-        print(name)
-        print(f'ROC-AUC    : {roc_auc:4f}')
-        print(f'PR-AUC-in  : {pr_auc_norm:4f}')
-        print(f'PR-AUC-out : {pr_auc_anom:4f}')
+        if not self.args.silent:
+            print(name)
+            print(f'ROC-AUC    : {roc_auc:4f}')
+            print(f'PR-AUC-in  : {pr_auc_norm:4f}')
+            print(f'PR-AUC-out : {pr_auc_anom:4f}')
 
         if calc_dummy:
             return real_preds, freq_preds, strat_preds, unif_preds
@@ -1731,7 +1818,7 @@ class LanguageModelingModel:
                                      sampler=eval_sampler,
                                      batch_size=args.eval_batch_size,
                                      collate_fn=collate,
-                                     num_workers=4)
+                                     num_workers=0 if self.device == "cpu" else 4)
 
         if args.n_gpu > 1:
             model = torch.nn.DataParallel(model)
@@ -1748,7 +1835,7 @@ class LanguageModelingModel:
 
         accs = []
 
-        for idx, batch in enumerate(tqdm(eval_dataloader, desc="inlier_sc")):
+        for idx, batch in enumerate(tqdm(eval_dataloader, desc="inlier_sc", disable=args.silent)):
             loss = 0
             initial_text_inlier = batch
             if not ("vanilla_electra" in self.extra_args
@@ -1920,7 +2007,7 @@ class LanguageModelingModel:
                                      sampler=eval_sampler,
                                      batch_size=args.eval_batch_size,
                                      collate_fn=collate,
-                                     num_workers=4)
+                                     num_workers=0 if self.device == "cpu" else 4)
 
         if args.n_gpu > 1:
             model = torch.nn.DataParallel(model)

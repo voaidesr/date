@@ -31,8 +31,8 @@ def export_ds(subsets, phase):
     for subset in raw_text:
         dump_data(phase, subset, raw_text[subset])
 
-wget.download("https://raw.githubusercontent.com/mhjabreel/CharCnn_Keras/master/data/ag_news_csv/train.csv")
-wget.download("https://raw.githubusercontent.com/mhjabreel/CharCnn_Keras/master/data/ag_news_csv/test.csv")
+if not os.path.exists("train.csv"): wget.download("https://raw.githubusercontent.com/mhjabreel/CharCnn_Keras/master/data/ag_news_csv/train.csv")
+if not os.path.exists("test.csv"): wget.download("https://raw.githubusercontent.com/mhjabreel/CharCnn_Keras/master/data/ag_news_csv/test.csv")
 
 ag_train = pd.read_csv('./train.csv', header=None)
 ag_test = pd.read_csv('./test.csv', header=None)
