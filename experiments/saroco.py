@@ -194,6 +194,7 @@ def run(args, train_args, masks, sched_params):
             summary = report(root, "test", model, test_rows, results)
             summary.update(step=steps, seed=seed, missing=missing, skipped=skipped)
             (root / "test.json").write_text(json.dumps(summary, indent=2))
+            print(f"Test AUROC {summary['auroc']:.2%} | AUPRC {summary['auprc']:.2%}", flush=True)
 
 
 def texts(rows):
