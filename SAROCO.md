@@ -78,20 +78,21 @@ For a published branch, use `https://github.com/voaidesr/date.git` as the clone 
 
 ## Colab
 
-Open [SaRoCo.ipynb](SaRoCo.ipynb) in Colab and select a GPU runtime. The notebook clones `extension/saroco` from GitHub. For a local branch, upload the bundle above to `/content/date.bundle` first. The notebook uses the bundle when present. A private GitHub repository also needs access credentials or a bundle.
+Open [SaRoCo.ipynb](SaRoCo.ipynb) in Colab, select a GPU runtime and run all cells. When prompted, select the local `date.bundle` created above. The notebook clones `extension/saroco` from the bundle. This works with an unpublished branch. If you already uploaded the bundle to `/content/date.bundle`, the notebook uses that copy. For a published branch, set `SOURCE = "https://github.com/voaidesr/date.git"`.
 
-Set `USE_DRIVE = True` to persist runs in `MyDrive/date-runs`. Run all cells for the GPU check, locked install, data preparation and smoke test. Set `RUN_TRAINING = True` to train. Use the following values in the single configuration cell. Each row uses `TRAIN_TEXT = "bodies"`.
+The first cell installs the locked environment. The second checks CUDA, prepares SaRoCo and runs the two-update smoke test. The last launches the full 5,000-step regular-body experiment and evaluates the final checkpoint on the test split. For validation only, remove `"--test"` from the last cell.
 
-| Experiment | TEXT | MASKING | CONTAMINATION |
-|---|---|---|---:|
-| Fixed | bodies | fixed | 0 |
-| Corrected | bodies | corrected | 0 |
-| 5% | bodies | corrected | 5 |
-| 10% | bodies | corrected | 10 |
-| 15% | bodies | corrected | 15 |
-| Headline transfer | headlines | corrected | 0 |
+Set `USE_DRIVE = True` to persist runs in `MyDrive/date-runs`. Re-run with identical parameters and the same output directory to resume. To run a different experiment, change `OPTIONS` in the first cell.
 
-Set `MAX_LENGTH` to 128, 256 or 512. Set `EVALUATE_TEST = True` only for the frozen configuration. Re-run the notebook with identical parameters and the same Drive directory to resume. The notebook runs the same `run.py saroco` commands as the shell.
+| Experiment | OPTIONS |
+|---|---|
+| Corrected | `[]` |
+| Fixed | `["--masking", "fixed"]` |
+| 5% | `["--contamination", "5"]` |
+| 10% | `["--contamination", "10"]` |
+| 15% | `["--contamination", "15"]` |
+| Headline transfer | `["--train-text", "bodies", "--text", "headlines"]` |
+| Longer contexts | `["--max-length", "256"]` or `["--max-length", "512"]` |
 
 ## Data and split checks
 
