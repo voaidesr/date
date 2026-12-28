@@ -1,5 +1,6 @@
 .venv/
 __pycache__/
+datasets/**
 datasets/*.csv
 datasets/*_od/
 datasets/bert-base-uncased/
