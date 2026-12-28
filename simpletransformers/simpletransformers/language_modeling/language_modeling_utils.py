@@ -212,7 +212,7 @@ def mp_score(score: np.array):
 
 def calculate_acc(predict: torch.Tensor, gt: torch.Tensor) -> torch.Tensor:
     with torch.no_grad():
-        logits = F.softmax(predict)
+        logits = F.softmax(predict, dim=1)
         predictions = logits.max(dim=1)[1]
 
         predictions = predictions.cpu().numpy()

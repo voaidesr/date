@@ -132,7 +132,6 @@ def run_exps():
         sched_params['sched_name'] = 'plateau'
         sched_params['factor'] = 0.1
         sched_params['patience'] = sched_patience
-        sched_params['verbose'] = True
         sched_params['threshold'] = 0.001
         sched_params['min_lr'] = min_lr
     else:

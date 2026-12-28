@@ -645,7 +645,7 @@ class LanguageModelingModel:
 
                     representations = output[7].cpu()
 
-                    out_softmax = F.softmax(d_output).cpu().numpy()
+                    out_softmax = F.softmax(d_output, dim=1).cpu().numpy()
 
                     unsorted_outs.append(out_softmax)
                     repr_list.append(representations)
@@ -990,7 +990,6 @@ class LanguageModelingModel:
                     optimizer=optimizer,
                     factor=sched_params['factor'],
                     patience=sched_params['patience'],
-                    verbose=sched_params['verbose'],
                     threshold=sched_params['threshold'],
                     min_lr=sched_params['min_lr'])
         else:
