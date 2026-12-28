@@ -1,3 +1,4 @@
+import math
 import pickle as pkl
 
 sample_len = 128
@@ -33,6 +34,9 @@ def mask_exists(mask, mask_list):
 
 
 def generate(length, count, fraction, rng):
+    size = int(length * fraction)
+    if not 0 < size < length or not 1 <= count <= math.comb(length, size):
+        raise ValueError("Invalid mask size or number of distinct patterns")
     patterns = []
     while len(patterns) < count:
         mask = mask_random_els([False] * length, fraction, rng)

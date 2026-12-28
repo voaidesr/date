@@ -30,8 +30,8 @@ from simpletransformers.config.model_args import LanguageModelingArgs
 from simpletransformers.custom_models.models import (
     ElectraForLanguageModelingModel, ElectraForPreTraining)
 from simpletransformers.language_modeling.language_modeling_utils import (
-    DocumentDataset, SimpleDataset, calculate_acc, get_metrics, mask_tokens,
-    mask_tokens_vanilla, merge_batches, mp_score, neg_entropy, pl_score,
+    DocumentDataset, SimpleDataset, calculate_acc, eligible_tokens, get_metrics, mask_tokens, rmd_loss,
+    mask_tokens_vanilla, merge_batches,
     plot_confusion_matrix, plot_to_image)
 from sklearn.dummy import DummyClassifier
 from sklearn.metrics import (PrecisionRecallDisplay, RocCurveDisplay, auc,
@@ -126,9 +126,6 @@ class LanguageModelingModel:
 
         self.current_epoch = 0
 
-        if not ("vanilla_electra" in self.extra_args and self.extra_args["vanilla_electra"] != False):
-            self.CELoss = nn.CrossEntropyLoss()
-
         self.masks = masks  # should be in the if
         logger.info(f'# MASKS: {len(self.masks)}')
 
@@ -181,11 +178,11 @@ class LanguageModelingModel:
 
         config_class, model_class, tokenizer_class = MODEL_CLASSES[model_type]
         self.tokenizer_class = tokenizer_class
-        new_tokenizer = False
 
         if self.args.tokenizer_name:
             self.tokenizer = tokenizer_class.from_pretrained(
-                self.args.tokenizer_name, cache_dir=self.args.cache_dir)
+                self.args.tokenizer_name, cache_dir=self.args.cache_dir,
+                do_lower_case=getattr(self.args, "do_lower_case", True))
         elif self.args.model_name:
             if self.args.model_name == "electra":
                 self.tokenizer = tokenizer_class.from_pretrained(
@@ -203,7 +200,6 @@ class LanguageModelingModel:
             else:
                 print("train_files", train_files)
                 self.train_tokenizer(train_files)
-                new_tokenizer = True
         if self.args.config_name:
             self.config = config_class.from_pretrained(
                 self.args.config_name, cache_dir=self.args.cache_dir)
@@ -212,12 +208,11 @@ class LanguageModelingModel:
                 model_name, cache_dir=self.args.cache_dir, **kwargs)
         else:
             self.config = config_class(**self.args.config, **kwargs)
-        if self.args.vocab_size:
-            self.config.vocab_size = self.args.vocab_size
-        if new_tokenizer:
-            self.config.vocab_size = len(self.tokenizer)
+        self.config.vocab_size = len(self.tokenizer)
+        self.config.pad_token_id = self.tokenizer.pad_token_id
 
         if self.args.model_type == "electra":
+            self.args.vocab_size = self.config.vocab_size
             if generator_name:
                 self.generator_config = ElectraConfig.from_pretrained(
                     generator_name)
@@ -229,8 +224,6 @@ class LanguageModelingModel:
             else:
                 self.generator_config = ElectraConfig(
                     **self.args.generator_config, **kwargs)
-                if new_tokenizer:
-                    self.generator_config.vocab_size = len(self.tokenizer)
 
             if discriminator_name:
                 self.discriminator_config = ElectraConfig.from_pretrained(
@@ -243,8 +236,10 @@ class LanguageModelingModel:
             else:
                 self.discriminator_config = ElectraConfig(
                     **self.args.discriminator_config, **kwargs)
-                if new_tokenizer:
-                    self.discriminator_config.vocab_size = len(self.tokenizer)
+            for config in (self.generator_config, self.discriminator_config):
+                config.vocab_size = self.config.vocab_size
+                config.pad_token_id = self.tokenizer.pad_token_id
+            self.extra_args["special_token_ids"] = self.tokenizer.all_special_ids
 
         if self.args.block_size <= 0:
             self.args.block_size = min(self.args.max_seq_length,
@@ -309,34 +304,15 @@ class LanguageModelingModel:
         else:
             logger.info(" Training language model from scratch")
             if self.args.model_type == "electra":
-                generator_model = ElectraForMaskedLM(
-                    config=self.generator_config)
-                discriminator_model = ElectraForPreTraining(
-                    config=self.discriminator_config,
-                    extra_args=self.extra_args)
-
                 self.model = ElectraForLanguageModelingModel(
                     config=self.config,
                     output_size=len(self.masks),
                     extra_args=self.extra_args,
-                    generator_model=generator_model,
-                    discriminator_model=discriminator_model,
                     generator_config=self.generator_config,
                     discriminator_config=self.discriminator_config,
                     tie_generator_and_discriminator_embeddings=self.args.
                     tie_generator_and_discriminator_embeddings,
                     random_generator=self.extra_args['random_generator'])
-                model_to_resize = (self.model.generator_model.module
-                                   if hasattr(self.model.generator_model,
-                                              "module") else
-                                   self.model.generator_model)
-                model_to_resize.resize_token_embeddings(len(self.tokenizer))
-
-                model_to_resize = (self.model.discriminator_model.module
-                                   if hasattr(self.model.discriminator_model,
-                                              "module") else
-                                   self.model.discriminator_model)
-                model_to_resize.resize_token_embeddings(len(self.tokenizer))
             else:
                 self.model = model_class(config=self.config)
                 model_to_resize = self.model.module if hasattr(
@@ -479,57 +455,24 @@ class LanguageModelingModel:
 
         self._move_model_to_device()
 
-        if "train_document" in self.extra_args and self.extra_args["train_document"] == True:
-            train_dataset = DocumentDataset(
-                self.tokenizer,
-                self.args,
-                train_file,
-                self.args.block_size,
-                2,
-                sliding_window=self.args.sliding_window)
+        def documents(source):
+            if isinstance(source, DocumentDataset):
+                return source
+            return DocumentDataset(self.tokenizer, self.args, source, self.args.block_size,
+                                   2, sliding_window=self.args.sliding_window)
 
-            eval_dataset = DocumentDataset(
-                self.tokenizer,
-                self.args,
-                eval_file,
-                self.args.block_size,
-                2,
-                sliding_window=self.args.sliding_window)
-            logger.info(" Using train_document")
+        eval_doc_dataset = documents(eval_file)
+        eval_doc_dataset_outliers = documents(eval_file_outlier)
+        if self.extra_args.get("train_document"):
+            train_dataset = documents(train_file)
+            eval_dataset = eval_doc_dataset
         else:
-            train_dataset = SimpleDataset(
-                self.tokenizer,
-                self.args,
-                train_file,
-                self.args.block_size,
-                2,
-                sliding_window=self.args.sliding_window)
-
-            eval_dataset = SimpleDataset(
-                self.tokenizer,
-                self.args,
-                eval_file,
-                self.args.block_size,
-                2,
-                sliding_window=self.args.sliding_window)
-
-        eval_doc_dataset = DocumentDataset(
-            self.tokenizer,
-            self.args,
-            eval_file,
-            self.args.block_size,
-            2,
-            sliding_window=self.args.sliding_window)
-
-        eval_doc_dataset_outliers = DocumentDataset(
-            self.tokenizer,
-            self.args,
-            eval_file_outlier,
-            self.args.block_size,
-            2,
-            sliding_window=self.args.sliding_window)
-
-        self.build_text_samples(eval_file, eval_file_outlier)
+            train_dataset = SimpleDataset(self.tokenizer, self.args, train_file, self.args.block_size,
+                                          2, sliding_window=self.args.sliding_window)
+            eval_dataset = SimpleDataset(self.tokenizer, self.args, eval_file, self.args.block_size,
+                                         2, sliding_window=self.args.sliding_window)
+        if self.args.tensorboard_dir or self.extra_args["extract_scores"]:
+            self.build_text_samples(eval_file, eval_file_outlier)
 
         global_step, tr_loss = self.train_anomaly(
             train_dataset,
@@ -542,7 +485,7 @@ class LanguageModelingModel:
         )
 
         self._save_model(output_dir, model=self.model)
-        if self.args.model_type == "electra":
+        if self.args.model_type == "electra" and not self.extra_args.get("record_losses"):
             self.save_discriminator()
             self.save_generator()
 
@@ -568,7 +511,7 @@ class LanguageModelingModel:
                 if batch is None:
                     continue
                 batch = batch.to(self.device).long()
-                output = model(batch)
+                output = model(batch, attention_mask=batch.ne(self.tokenizer.pad_token_id))
                 reprs = output[-1].cpu().numpy()
                 reprs = np.split(reprs, idx_list)
                 reprs = np.array([np.mean(t, axis=0) for t in reprs])
@@ -585,244 +528,35 @@ class LanguageModelingModel:
                     pkl.dump(representations, f_out)
             del representations
 
+    @torch.no_grad()
     def test_anomaly(self, batch):
-        args = self.args
-        tokenizer = self.tokenizer
-        if not ("vanilla_electra" in self.extra_args and self.extra_args["vanilla_electra"] != False):
-            masks = self.masks
-            masks_len = len(masks)
-            unsorted_outs = []
-        else:
-            masks_len = self.extra_args['vanilla_electra']['no_masks']
-
-        rmd_classes = masks_len #hardcoded, should be changed for RMD anomaly detection
-        masks_len = 1
-
-        unsorted_outs_rtd = []
-        repr_list = []
-        preds = []
-        batch_size = batch.shape[0]
-        unsorted_outs_rtd_electra = []
-        binary_labels = []
-        pad_labels = []
-
-        model = self.model
-        model.eval()
-
-        input_tokens = []
-
-        if 'replace_tokens' in self.extra_args:
-            replace_tokens = self.extra_args['replace_tokens']
-        else:
-            replace_tokens = True
-
-        with torch.no_grad():
-
-            if not ("vanilla_electra" in self.extra_args and self.extra_args["vanilla_electra"] != False):
-                # to do: just viable masks
-                for mask_idx, mask_ in enumerate(masks):
-
-                    mask_['mask'] = [False for _ in mask_['mask']]
-
-                    inputs, labels, _ = mask_tokens(batch, tokenizer, masks, args, custom_mask=mask_, train=False, no_mask=True)
-
-                    is_pad = [[1 if el == tokenizer.convert_tokens_to_ids(tokenizer.pad_token) else 0 for el in input_] for input_ in inputs]
-                    is_pad = np.array(is_pad)
-                    pad_labels.append(np.expand_dims(is_pad, axis=1))
-
-                    labels_bin = [[0 if el == -100 else 1 for el in mask]
-                                  for mask in labels]
-
-                    labels_bin = np.array(labels_bin)
-                    binary_labels.append(np.expand_dims(labels_bin, axis=1))
-
-                    inputs = inputs.to(self.device)
-                    labels = labels.to(self.device)
-
-                    output = model(inputs, masked_lm_labels=labels, replace_tokens=replace_tokens) if args.mlm else model(inputs, labels=labels)
-
-                    d_output, d_inputs, rtd_output = output[2], output[3].cpu(), output[8]
-
-                    representations = output[7].cpu()
-
-                    out_softmax = F.softmax(d_output, dim=1).cpu().numpy()
-
-                    unsorted_outs.append(out_softmax)
-                    repr_list.append(representations)
-
-                    rtd_output = F.sigmoid(rtd_output).cpu().numpy()
-
-                    rtd_full_probs = 1 - rtd_output
-                    rtd_full_probs = np.expand_dims(rtd_full_probs, axis=-1)
-
-                    rtd_full_probs = np.concatenate((rtd_full_probs, np.expand_dims(rtd_output, axis=-1)), axis=-1)
-                    unsorted_outs_rtd_electra.append(np.expand_dims(rtd_full_probs, axis=1))
-
-                    if len(rtd_output.shape) == 1:
-                        rtd_output = np.expand_dims(rtd_output, 0)
-
-                    row_sums_rtd = rtd_output.sum(axis=1)
-                    rtd_output_normalized = rtd_output / row_sums_rtd[:, np.newaxis]
-                    unsorted_outs_rtd.append(rtd_output_normalized)
-                    break
-            else:
-                for mask_idx in range(self.extra_args['vanilla_electra']['no_masks']):
-
-                    inputs, labels = mask_tokens_vanilla(
-                        batch, tokenizer, args) if args.mlm else (batch, batch)
-
-                    is_pad = [[1 if el == tokenizer.convert_tokens_to_ids(tokenizer.pad_token) else 0 for el in input_] for input_ in inputs]
-                    is_pad = np.array(is_pad)
-                    pad_labels.append(np.expand_dims(is_pad, axis=1))
-
-                    labels_bin = [[0 if el == -100 else 1 for el in mask]
-                                  for mask in labels]
-
-                    labels_bin = np.array(labels_bin)
-                    binary_labels.append(np.expand_dims(labels_bin, axis=1))
-
-                    inputs = inputs.to(self.device)
-                    labels = labels.to(self.device)
-
-                    output = model(inputs, masked_lm_labels=labels) if args.mlm else model(inputs, labels=labels)
-
-                    rtd_output = output[6]
-                    rtd_output = F.sigmoid(rtd_output).cpu().numpy()
-
-                    rtd_full_probs = 1 - rtd_output
-                    rtd_full_probs = np.expand_dims(rtd_full_probs, axis=-1)
-                    rtd_full_probs = np.concatenate((rtd_full_probs, np.expand_dims(rtd_output, axis=-1)), axis=-1)
-                    unsorted_outs_rtd_electra.append(np.expand_dims(rtd_full_probs, axis=1))
-
-                    row_sums_rtd = rtd_output.sum(axis=1)
-                    rtd_output_normalized = rtd_output / row_sums_rtd[:, np.newaxis]
-                    unsorted_outs_rtd.append(rtd_output_normalized)
-                    break
-
-        rtd_full_probs = np.concatenate(unsorted_outs_rtd_electra, axis=1)
-        binary_labels = np.concatenate(binary_labels, axis=1)
-        pad_labels = np.concatenate(pad_labels, axis=1)
-
-        if len(rtd_full_probs.shape) == 3:
-            rtd_full_probs = np.expand_dims(rtd_full_probs, 0)
-
-        if not ("vanilla_electra" in self.extra_args and self.extra_args["vanilla_electra"] != False):
-            unsorted_outs = np.concatenate(unsorted_outs, axis=0)  # axis 0 is inference batch
-            repr_list = np.concatenate(repr_list, axis=0)
-
-            unsorted_outs = np.reshape(unsorted_outs, (masks_len, batch_size, rmd_classes))
-            unsorted_outs = np.transpose(unsorted_outs, (1, 0, 2))
-
-            scores_ne = np.zeros((unsorted_outs.shape[0], unsorted_outs.shape[1]))
-            scores_pl = np.zeros((unsorted_outs.shape[0], unsorted_outs.shape[1]))
-            scores_mp = np.zeros((unsorted_outs.shape[0], unsorted_outs.shape[1]))
-
-        unsorted_outs_rtd = np.concatenate(unsorted_outs_rtd, axis=0)
-        unsorted_outs_rtd = np.reshape(unsorted_outs_rtd, (masks_len, batch_size, self.extra_args["max_seq_length"]))
-        unsorted_outs_rtd = np.transpose(unsorted_outs_rtd, (1, 0, 2))
-
-        scores_pl_electra = np.zeros(
-            (unsorted_outs_rtd.shape[0], unsorted_outs_rtd.shape[1]))
-        scores_pl_electra_corrupt = np.zeros(
-            (unsorted_outs_rtd.shape[0], unsorted_outs_rtd.shape[1]))
-        scores_pl_electra_clean = np.zeros(
-            (unsorted_outs_rtd.shape[0], unsorted_outs_rtd.shape[1]))
-
-        scores_ne_electra_2 = np.zeros((unsorted_outs_rtd.shape[0], unsorted_outs_rtd.shape[1]))
-        scores_pl_electra_2 = np.zeros((unsorted_outs_rtd.shape[0], unsorted_outs_rtd.shape[1]))
-        scores_mp_electra_2 = np.zeros((unsorted_outs_rtd.shape[0], unsorted_outs_rtd.shape[1]))
-
-        self.current_batch_scores_pl = np.full_like(unsorted_outs_rtd, np.inf)
-
-        short_anomalies = 0
-
-        if not ("vanilla_electra" in self.extra_args and self.extra_args["vanilla_electra"] != False):
-            for b_el in range(unsorted_outs.shape[0]):  #batch elem
-                for msk_idx in range(unsorted_outs.shape[1]):
-                    scores_ne[b_el][msk_idx] = neg_entropy(unsorted_outs[b_el][msk_idx][:]) #batch_el, msk_id, probs
-                    scores_pl[b_el][msk_idx] = unsorted_outs[b_el][msk_idx][msk_idx]
-                    scores_mp[b_el][:] = np.max(unsorted_outs[b_el][:][:], axis=1)
-
-                    score_mp_electra_2 = []
-                    score_ne_electra_2 = []
-                    score_pl_electra_2 = []
-
-                    seq_len = np.count_nonzero(pad_labels[b_el][msk_idx]==0)
-
-                    for seq_el in range(rtd_full_probs.shape[-2]):  # for every el in seq
-                        if seq_el == 0 or seq_el == rtd_full_probs.shape[-2] - 1:
-                            continue
-
-                        label_idx = binary_labels[b_el][msk_idx][seq_el]
-
-                        score_ne_val = neg_entropy(rtd_full_probs[b_el][msk_idx][seq_el][:])
-                        score_pl_val = rtd_full_probs[b_el][msk_idx][seq_el][label_idx]
-                        score_mp_val = np.max(rtd_full_probs[b_el][msk_idx][seq_el][:])
-
-                        if "short_anomalies" in self.extra_args:
-                            if seq_len <= self.extra_args['short_anomalies']:
-                                score_ne_val = 0
-                                score_pl_val = 0
-                                score_mp_val = 0
-
-                        if pad_labels[b_el][msk_idx][seq_el] == 0:
-                            score_mp_electra_2.append(score_mp_val)
-                            score_ne_electra_2.append(score_ne_val)
-                            self.current_batch = batch.numpy()
-                            self.current_batch_scores_pl[b_el][msk_idx][seq_el] = score_pl_val
-                            score_pl_electra_2.append(score_pl_val)
-
-                    scores_ne_electra_2[b_el][msk_idx] = np.mean(score_ne_electra_2)
-                    scores_pl_electra_2[b_el][msk_idx] = np.mean(score_pl_electra_2)
-                    scores_mp_electra_2[b_el][msk_idx] = np.mean(score_mp_electra_2)
-                    break
-
-            scores_ne = scores_ne.mean(axis=-1)
-            scores_pl = scores_pl.mean(axis=-1)
-            scores_mp = scores_mp.mean(axis=-1)
-
-            scores_ne_electra_2 = scores_ne_electra_2.mean(axis=-1)
-            scores_pl_electra_2 = scores_pl_electra_2.mean(axis=-1)
-            scores_mp_electra_2 = scores_mp_electra_2.mean(axis=-1)
-
-            return scores_pl, scores_mp, scores_ne, scores_pl_electra_2, scores_mp_electra_2, scores_ne_electra_2, repr_list
-        else:
-            for b_el in range(unsorted_outs_rtd.shape[0]):  #batch elem
-                for msk_idx in range(self.extra_args['vanilla_electra']['no_masks']):
-
-                    score_mp_electra_2 = []
-                    score_ne_electra_2 = []
-                    score_pl_electra_2 = []
-
-                    for seq_el in range(rtd_full_probs.shape[-2]):  # for every el in seq
-                        if seq_el == 0 or seq_el == rtd_full_probs.shape[-2] - 1:
-                            continue
-                        # score_ne_electra[seq_el] = neg_entropy(rtd_full_probs[b_el][msk_idx][seq_el][:])
-                        label_idx = binary_labels[b_el][msk_idx][seq_el]
-                        # score_pl_electra[seq_el] = rtd_full_probs[b_el][msk_idx][seq_el][label_idx]
-                        # score_mp_electra[seq_el] = np.max(rtd_full_probs[b_el][msk_idx][seq_el][:])
-
-                        score_ne_val = neg_entropy(rtd_full_probs[b_el][msk_idx][seq_el][:])
-                        score_pl_val = rtd_full_probs[b_el][msk_idx][seq_el][label_idx]
-                        score_mp_val = np.max(rtd_full_probs[b_el][msk_idx][seq_el][:])
-
-                        if pad_labels[b_el][msk_idx][seq_el] == 0:
-                            score_mp_electra_2.append(score_mp_val)
-                            score_ne_electra_2.append(score_ne_val)
-                            self.current_batch = batch.numpy()
-                            self.current_batch_scores_pl[b_el][msk_idx][seq_el] = score_pl_val
-                            score_pl_electra_2.append(score_pl_val)
-
-                    scores_ne_electra_2[b_el][msk_idx] = np.mean(score_ne_electra_2)
-                    scores_pl_electra_2[b_el][msk_idx] = np.mean(score_pl_electra_2)
-                    scores_mp_electra_2[b_el][msk_idx] = np.mean(score_mp_electra_2)
-                    break
-
-            scores_ne_electra_2 = scores_ne_electra_2.mean(axis=-1)
-            scores_pl_electra_2 = scores_pl_electra_2.mean(axis=-1)
-            scores_mp_electra_2 = scores_mp_electra_2.mean(axis=-1)
-
-            return scores_pl_electra_2, score_mp_electra_2, scores_ne_electra_2
+        """One clean pass. PL_RTD is the probability of the original class."""
+        self.model.eval()
+        vanilla = self.extra_args.get("vanilla_electra", False)
+        inputs = batch.clone()
+        labels = torch.full_like(batch, -100)
+        if vanilla:
+            inputs, labels = mask_tokens_vanilla(inputs, self.tokenizer, self.args)
+        output = self.model(
+            inputs.to(self.device), masked_lm_labels=labels.to(self.device),
+            attention_mask=batch.ne(self.tokenizer.pad_token_id).to(self.device),
+            replace_tokens=bool(vanilla),
+        )
+        replaced = output[-1].sigmoid().cpu()
+        targets = output[-3].cpu().bool()
+        pl = torch.where(targets, replaced, 1 - replaced)
+        mp = torch.maximum(replaced, 1 - replaced)
+        ne = (1 + replaced) * torch.log2(1 + replaced) + (2 - replaced) * torch.log2(2 - replaced)
+        valid = eligible_tokens(batch, self.tokenizer.all_special_ids)
+        self.current_batch = batch.numpy()
+        self.current_batch_scores_pl = pl.masked_fill(~valid, float("nan")).numpy()[:, None, :]
+        scores = tuple(values.masked_fill(~valid, 0).sum(1).div(valid.sum(1)).numpy()
+                       for values in (pl, mp, ne))
+        if vanilla:
+            return scores
+        probs = output[2].softmax(1).cpu().numpy()
+        rmd_ne = ((1 + probs) * np.log2(1 + probs)).sum(1)
+        return (probs[:, 0], probs.max(1), rmd_ne, *scores, output[7].cpu().numpy())
 
     def train_anomaly(
         self,
@@ -1031,8 +765,10 @@ class LanguageModelingModel:
                 **kwargs)
 
         self.evaluations = []
+        self.training_losses = []
         started = time.monotonic()
         model.train()
+        results = {}
         preds_total, gt_total = None, None
         checkpoint = Path(args.output_dir).parent / "checkpoint.pt"
         resume = None
@@ -1044,6 +780,7 @@ class LanguageModelingModel:
             model.train(resume["training"])
             masks[:] = resume["masks"]
             self.evaluations = resume["evaluations"]
+            self.training_losses = resume.get("training_losses", [])
             global_step = self.global_step = resume["step"]
             started -= resume["elapsed"]
             (tr_loss, logging_loss, tr_loss_disc, logging_loss_disc,
@@ -1096,7 +833,8 @@ class LanguageModelingModel:
                 if not ("vanilla_electra" in self.extra_args and self.extra_args["vanilla_electra"] != False):
                     labels_clf = labels_clf.to(self.device)
 
-                outputs = model(inputs, masked_lm_labels=labels)
+                outputs = model(inputs, masked_lm_labels=labels,
+                                attention_mask=batch.ne(tokenizer.pad_token_id).to(self.device))
 
                 if "vanilla_electra" in self.extra_args and self.extra_args["vanilla_electra"] != False:
                     g_loss = outputs[0]
@@ -1116,7 +854,7 @@ class LanguageModelingModel:
                         preds_total = np.append(preds_total, preds)
                         gt_total = np.append(gt_total, gt)
 
-                    d_loss = self.CELoss(d_output, labels_clf.long())
+                    d_loss = rmd_loss(d_output, labels_clf.long())
 
                     loss += (self.extra_args["rmd_loss_weight"] * d_loss)  #RMD Loss
 
@@ -1191,6 +929,9 @@ class LanguageModelingModel:
                 model.zero_grad()
                 global_step += 1
                 self.global_step = global_step
+                if self.extra_args.get("record_losses"):
+                    self.training_losses.append(dict(step=global_step, loss=current_loss,
+                                                     rtd=current_loss_electra_disc, rmd=current_loss_disc))
 
                 if args.logging_steps > 0 and global_step % args.logging_steps == 0:
                     if tb_writer and "plot_conf_mtx" in self.extra_args:
@@ -1224,10 +965,11 @@ class LanguageModelingModel:
                     logging_loss_gen = tr_loss_gen
                     logging_acc = tr_acc
 
-                if args.evaluate_during_training and (
-                        args.evaluate_during_training_steps > 0
-                        and global_step % args.evaluate_during_training_steps
-                        == 0):
+                evaluate = (global_step == t_total or
+                            global_step % self.extra_args["evaluate_during_training_steps_anomaly"] == 0)
+                if args.evaluate_during_training and args.evaluate_during_training_steps > 0 and (
+                        global_step == 1 or evaluate or
+                        global_step % args.evaluate_during_training_steps == 0):
                     logger.info(' EVALUATING ANOMALIES (NORMAL) [in-epoch]')
                     results = self.eval_model_anomaly(
                         eval_dataset,
@@ -1258,8 +1000,6 @@ class LanguageModelingModel:
                                                  value, global_step)
 
 
-                evaluate = (global_step == t_total or
-                            global_step % self.extra_args["evaluate_during_training_steps_anomaly"] == 0)
                 if (args.evaluate_during_training and args.evaluate_during_training_steps > 0
                         and global_step >= self.extra_args["eval_anomaly_after"] and global_step > 1 and evaluate):
 
@@ -1295,7 +1035,8 @@ class LanguageModelingModel:
                                     inputs, labels, _ = mask_tokens(batch, tokenizer, masks, args, custom_mask=mask_repr, train=False, no_mask=True)
                                     inputs = inputs.to(self.device)
                                     labels = labels.to(self.device)
-                                    output = model(inputs, masked_lm_labels=labels, replace_tokens=False) if args.mlm else model(inputs, labels=labels)
+                                    output = model(inputs, masked_lm_labels=labels, replace_tokens=False,
+                                                   attention_mask=inputs.ne(tokenizer.pad_token_id))
                                     representations = output[7].cpu()
                                     train_reprs.append(representations)
                                 train_reprs = np.concatenate(train_reprs, axis=0)
@@ -1321,19 +1062,25 @@ class LanguageModelingModel:
                           f"AUPR-in {result_docs['PL_RTD/pr_auc_in']:.2%} | "
                           f"AUPR-out {result_docs['PL_RTD/pr_auc_out']:.2%}", flush=True)
                     self.evaluations.append(dict(step=global_step, seconds=time.monotonic() - started,
-                                                 loss=tr_loss / global_step, **result_docs))
+                                                 loss=tr_loss / global_step,
+                                                 validation_loss=results.get("loss"),
+                                                 validation_rtd=results.get("loss_rtd"),
+                                                 validation_rmd=results.get("loss_rmd"),
+                                                 **result_docs))
 
                     if self.extra_args.get("checkpoint"):
                         history = checkpoint.with_name("evaluations.csv")
                         pd.DataFrame(self.evaluations).to_csv(history.with_suffix(".tmp"), index=False)
                         history.with_suffix(".tmp").replace(history)
 
+                model.train()
                 stopping = getattr(self, "stop_requested", False)
                 if self.extra_args.get("checkpoint") and (
                         stopping or global_step == 1 or evaluate or step + 1 == len(train_dataloader)):
                     state = dict(model=model.state_dict(), optimizer=optimizer.state_dict(),
                                  scheduler=scheduler.state_dict(), training=model.training,
                                  masks=masks, evaluations=self.evaluations, step=global_step,
+                                 training_losses=self.training_losses,
                                  epoch=current_epoch, batch=step + 1, epoch_rng=epoch_rng,
                                  torch=torch.get_rng_state(), python=random.getstate(),
                                  numpy=np.random.get_state(), elapsed=time.monotonic() - started,
@@ -1344,6 +1091,10 @@ class LanguageModelingModel:
                     temporary = checkpoint.with_suffix(".tmp")
                     torch.save(state, temporary)
                     temporary.replace(checkpoint)
+                    if self.training_losses:
+                        history = checkpoint.with_name("training.csv")
+                        pd.DataFrame(self.training_losses).to_csv(history.with_suffix(".tmp"), index=False)
+                        history.with_suffix(".tmp").replace(history)
 
                 if stopping:
                     raise SystemExit(130)
@@ -1370,79 +1121,41 @@ class LanguageModelingModel:
 
         self._move_model_to_device()
 
-        with torch.no_grad():
-            result = self.evaluate_anomaly(eval_dataset,
-                                           global_step=global_step,
-                                           **kwargs)
+        # Compare validation losses on the same corruption draws at each step.
+        python_rng = random.getstate()
+        devices = [] if self.device == "cpu" else [torch.cuda.current_device()]
+        try:
+            with torch.no_grad(), torch.random.fork_rng(devices=devices):
+                random.seed(self.args.manual_seed)
+                torch.manual_seed(self.args.manual_seed)
+                result = self.evaluate_anomaly(eval_dataset, global_step=global_step, **kwargs)
+        finally:
+            random.setstate(python_rng)
         self.results.update(result)
 
         return result
 
     def calculate_scores(self, dataloader, tqdm_name):
-        """ Should be in utils.py
-        """
-        first = True
-        idx_list = dataloader.dataset.idx_l
-        self.idx_list = idx_list
-
-        self.dataset_scores_pl_electra = []
-
+        self.idx_list = dataloader.dataset.idx_l
+        batches, tokens, token_scores = [], [], []
         for batch in tqdm(dataloader, desc=tqdm_name, disable=self.args.silent):
-            if first == True:
-                if not ("vanilla_electra" in self.extra_args and self.extra_args["vanilla_electra"] != False):
-                    scores_pl, scores_mp, scores_ne, scores_pl_electra_2, scores_mp_electra_2, scores_ne_electra_2, repr_list = self.test_anomaly(batch.long())
-                    self.repr_list = repr_list
-                    self.current_data = self.current_batch
-                    self.current_scores_pl = self.current_batch_scores_pl
-                else:
-                    scores_pl_electra_2, scores_mp_electra_2, scores_ne_electra_2 = self.test_anomaly(batch.long())
-                    self.current_data = self.current_batch
-                    self.current_scores_pl = self.current_batch_scores_pl
+            batches.append(self.test_anomaly(batch.long()))
+            tokens.append(self.current_batch)
+            token_scores.append(self.current_batch_scores_pl)
 
-                first = False
-            else:
-                if not ("vanilla_electra" in self.extra_args and self.extra_args["vanilla_electra"] != False):
-                    batch_scores_pl, batch_scores_mp, batch_scores_ne, batch_scores_pl_electra_2, batch_scores_mp_electra_2, batch_scores_ne_electra_2, repr_list = self.test_anomaly(batch.long())
-                    scores_ne = np.concatenate((scores_ne, batch_scores_ne), axis=0)
-                    scores_pl = np.concatenate((scores_pl, batch_scores_pl), axis=0)
-                    scores_mp = np.concatenate((scores_mp, batch_scores_mp), axis=0)
-                    self.repr_list = np.concatenate((self.repr_list, repr_list), axis=0)
-                    self.current_data = np.concatenate((self.current_data, self.current_batch), axis=0)
-                    self.current_scores_pl = np.concatenate((self.current_scores_pl, self.current_batch_scores_pl), axis=0)
-                else:
-                    batch_scores_pl_electra_2, batch_scores_mp_electra_2, batch_scores_ne_electra_2 = self.test_anomaly(batch.long())
-                    self.current_data = np.concatenate((self.current_data, self.current_batch), axis=0)
-                    self.current_scores_pl = np.concatenate((self.current_scores_pl, self.current_batch_scores_pl), axis=0)
+        def documents(parts):
+            return np.split(np.concatenate(parts), self.idx_list)
 
-                scores_ne_electra_2 = np.concatenate((scores_ne_electra_2, batch_scores_ne_electra_2), axis=0)
-
-                scores_pl_electra_2 = np.concatenate((scores_pl_electra_2, batch_scores_pl_electra_2), axis=0)
-                scores_mp_electra_2 = np.concatenate((scores_mp_electra_2, batch_scores_mp_electra_2), axis=0)
-
-        if not ("vanilla_electra" in self.extra_args and self.extra_args["vanilla_electra"] != False):
-            scores_ne = np.split(scores_ne, idx_list)
-            scores_ne = np.array([np.mean(score) for score in scores_ne])
-
-            scores_pl = np.split(scores_pl, idx_list)
-            scores_pl = np.array([np.mean(score) for score in scores_pl])
-
-            scores_mp = np.split(scores_mp, idx_list)
-            scores_mp = np.array([np.mean(score) for score in scores_mp])
-
-        self.current_data = np.split(self.current_data, idx_list)
-        self.current_scores_pl = np.split(self.current_scores_pl, idx_list)
-        self.repr_list = np.split(self.repr_list, idx_list)
-
-        scores_pl_electra_2 = np.split(scores_pl_electra_2, idx_list)
-        scores_pl_electra_2 = np.array([np.mean(score) for score in scores_pl_electra_2])
-
-        scores_mp_electra_2 = np.split(scores_mp_electra_2, idx_list)
-        scores_mp_electra_2 = np.array([np.mean(score) for score in scores_mp_electra_2])
-
-        if not ("vanilla_electra" in self.extra_args and self.extra_args["vanilla_electra"] != False):
-            return scores_pl, scores_mp, scores_ne, scores_pl_electra_2, scores_mp_electra_2, scores_ne_electra_2
-        else:
-            return scores_pl_electra_2, scores_mp_electra_2, scores_ne_electra_2
+        self.current_data = documents(tokens)
+        self.current_scores_pl = documents(token_scores)
+        columns = list(zip(*batches))
+        if not self.extra_args.get("vanilla_electra", False):
+            self.repr_list = documents(columns.pop())
+        scores = [np.array([doc.mean() for doc in documents(column)]) for column in columns]
+        if self.extra_args.get("token_weighted"):
+            # SaRoCo uses non-overlapping windows, so each eligible token counts once.
+            scores[-3] = np.array([np.nanmean(doc) for doc in self.current_scores_pl])
+        return tuple(scores)
 
     def get_text_samples(self, anomaly_results): #inlier, then anomaly
         for name in anomaly_results:
@@ -1701,6 +1414,7 @@ class LanguageModelingModel:
             results["PL_RTD/roc_auc"], results["PL_RTD/pr_auc_in"], results["PL_RTD/pr_auc_out"] = real_preds_pl_electra_bug
             results["MP_RTD/roc_auc"], results["MP_RTD/pr_auc_in"], results["MP_RTD/pr_auc_out"] = real_preds_mp_electra_bug
 
+            self.document_scores = np.concatenate((inlier_scores_pl_electra_2, anomaly_scores_pl_electra_2))
             anomaly_results_cutoff = {
                 "PL_RTD": {
                     "cutoff":
@@ -1851,7 +1565,8 @@ class LanguageModelingModel:
             labels = labels.to(self.device)
 
 
-            outputs = model(inputs, masked_lm_labels=labels)
+            outputs = model(inputs, masked_lm_labels=labels,
+                                attention_mask=batch.ne(tokenizer.pad_token_id).to(self.device))
 
             if "vanilla_electra" in self.extra_args and self.extra_args[
                     "vanilla_electra"] != False:
@@ -1869,7 +1584,7 @@ class LanguageModelingModel:
 
                 accs.append(accuracy.item())
 
-                d_loss = self.CELoss(d_output, labels_clf.long())
+                d_loss = rmd_loss(d_output, labels_clf.long())
                 loss += (self.extra_args["rmd_loss_weight"] * d_loss
                          )  #RMD Loss
 
@@ -2018,14 +1733,14 @@ class LanguageModelingModel:
         for batch in tqdm(eval_dataloader,
                           disable=args.silent or silent,
                           desc="Running Evaluation"):
-            inputs, labels = mask_tokens(batch, tokenizer, args,
+            inputs, labels, _ = mask_tokens(batch, tokenizer, self.masks, args,
                                          train=False) if args.mlm else (batch,
                                                                         batch)
             inputs = inputs.to(self.device)
             labels = labels.to(self.device)
             with torch.no_grad():
                 outputs = model(
-                    inputs, masked_lm_labels=labels) if args.mlm else model(
+                    inputs, masked_lm_labels=labels, attention_mask=inputs.ne(tokenizer.pad_token_id)) if args.mlm else model(
                         inputs, labels=labels)
                 if args.model_type == "electra":
                     g_loss = outputs[0]

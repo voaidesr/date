@@ -3,6 +3,12 @@ __pycache__/
 datasets/*.csv
 datasets/*_od/
 datasets/bert-base-uncased/
+datasets/saroco/
+*.pt
+*.pth
+*.bin
+*.safetensors
+.pytest_cache/
 runs/
 outputs/
 token_scores/

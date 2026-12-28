@@ -1,4 +1,6 @@
-import copy
+import math
+import random
+from functools import lru_cache
 import io
 import itertools
 import logging
@@ -29,7 +31,7 @@ def encode_sliding_window(data):
     tokenizer, line, max_seq_length, special_tokens_count, stride, no_padding = data
 
     tokens = tokenizer.tokenize(line)
-    stride = int(max_seq_length * stride)
+    stride = min(max_seq_length - special_tokens_count, max(1, int(max_seq_length * stride)))
     token_sets = []
     if len(tokens) > max_seq_length - special_tokens_count:
         token_sets = [tokens[i : i + max_seq_length - special_tokens_count] for i in range(0, len(tokens), stride)]
@@ -65,7 +67,7 @@ def encode_sliding_window_custom(data, tokenizer):
     line, max_seq_length, special_tokens_count, stride, no_padding = data
 
     tokens = tokenizer.tokenize(line)
-    stride = int(max_seq_length * stride)
+    stride = min(max_seq_length - special_tokens_count, max(1, int(max_seq_length * stride)))
     token_sets = []
     if len(tokens) > max_seq_length - special_tokens_count:
         token_sets = [tokens[i : i + max_seq_length - special_tokens_count] for i in range(0, len(tokens), stride)]
@@ -138,7 +140,6 @@ class SimpleDataset(Dataset):
             logger.info(f" Made example list. Length: {len(self.examples)}. Expanding...")
 
         self.examples = [example for example_set in self.examples for example in example_set]
-
         logger.info(" Expanded example list.")
         logger.info(f" Examples: {len(self.examples)}")
         logger.info(80 * '-')
@@ -152,38 +153,32 @@ class SimpleDataset(Dataset):
 
 class DocumentDataset(Dataset):
     def __init__(self, tokenizer, args, file_path, block_size=514, special_tokens_count=2, sliding_window=False):
-        logger.info(f" DocumentDataset - {file_path}")
-        assert os.path.isfile(file_path)
         self.tokenizer = tokenizer
-
-        block_size = block_size - special_tokens_count
-        directory, filename = os.path.split(file_path)
-
-        logger.info(" Creating document dataset from %s", file_path)
-
-        no_padding = False
-
-        with open(file_path, encoding="utf-8") as f:
-            logger.info(f" Opened {file_path}")
-
-            self.examples = [
-                [encode_sliding_window_custom((line, args.max_seq_length, special_tokens_count, args.stride, no_padding), tokenizer)]
-                for line in f.read().splitlines()
-                if (len(line) > 0 and not line.isspace())
-            ]
-
-            logger.info(f" Made example list. Total samples: {len(self.examples)}. Expanding...")
-
-        self.examples = [example for example_set in self.examples for example in example_set]
-
-        idx_bot = [len(ex) for ex in self.examples]
-
-        idx_l = []
-        for idx in idx_bot:
-            idx_l.append(idx) if len(idx_l) == 0 else idx_l.append(idx_l[-1] + idx)
-        self.idx_l = idx_l[:-1]
-
-        self.examples = [exp for ex_list in self.examples for exp in ex_list]
+        if isinstance(file_path, (str, os.PathLike)):
+            with open(file_path, encoding="utf-8") as source:
+                lines = source.read().splitlines()
+        else:
+            lines = file_path
+        # An all-special window has no RTD targets or document score.
+        special = set(tokenizer.all_special_ids)
+        self.examples = []
+        self.idx_l = []
+        self.skipped = []
+        for index, line in enumerate(lines):
+            if not line.strip():
+                continue
+            windows = encode_sliding_window_custom(
+                (line, args.max_seq_length, special_tokens_count, args.stride, False), tokenizer
+            )
+            windows = [window for window in windows if not special.issuperset(window)]
+            if not windows:
+                if not getattr(args, "skip_empty_documents", False):
+                    raise ValueError(f"Document {index} has no eligible tokens")
+                self.skipped.append(index)
+                continue
+            self.examples.extend(windows)
+            self.idx_l.append(len(self.examples))
+        self.idx_l = self.idx_l[:-1]
 
         logger.info(" Expanded example list.")
         logger.info(f" Examples: {len(self.examples)}")
@@ -217,9 +212,9 @@ def calculate_acc(predict: torch.Tensor, gt: torch.Tensor) -> torch.Tensor:
 
         predictions = predictions.cpu().numpy()
         gt = gt.cpu().numpy()
-        correct = (gt == predictions).sum()
-        total = len(gt)
-        acc = correct/total
+        valid = gt != -100
+        correct = (gt[valid] == predictions[valid]).sum()
+        acc = correct / max(1, valid.sum())
 
         return acc, predictions, gt
 
@@ -265,14 +260,8 @@ def mask_tokens_vanilla(inputs: torch.Tensor, tokenizer: PreTrainedTokenizer, ar
     # We sample a few tokens in each sequence for masked-LM training
     # (with probability args.mlm_probability defaults to 0.15 in Bert/RoBERTa)
     probability_matrix = torch.full(labels.shape, args.mlm_probability)
-    special_tokens_mask = [
-        tokenizer.get_special_tokens_mask(val, already_has_special_tokens=True) for val in labels.tolist()
-    ]
 
-    probability_matrix.masked_fill_(torch.tensor(special_tokens_mask, dtype=torch.bool), value=0.0)
-    if tokenizer._pad_token is not None:
-        padding_mask = labels.eq(tokenizer.pad_token_id)
-        probability_matrix.masked_fill_(padding_mask, value=0.0)
+    probability_matrix.masked_fill_(~eligible_tokens(labels, tokenizer.all_special_ids), value=0.0)
     masked_indices = torch.bernoulli(probability_matrix).bool()
     labels[~masked_indices] = -100  # We only compute loss on masked tokens
 
@@ -286,152 +275,90 @@ def mask_tokens_vanilla(inputs: torch.Tensor, tokenizer: PreTrainedTokenizer, ar
 
         # 10% of the time, we replace masked input tokens with random word
         indices_random = torch.bernoulli(torch.full(labels.shape, 0.5)).bool() & masked_indices & ~indices_replaced
-        random_words = torch.randint(len(tokenizer), labels.shape, dtype=torch.long)
+        special = set(tokenizer.all_special_ids)
+        vocab = torch.tensor([i for i in range(len(tokenizer)) if i not in special])
+        random_words = vocab[torch.randint(len(vocab), labels.shape)]
         inputs[indices_random] = random_words[indices_random]
 
         # The rest of the time (10% of the time) we keep the masked input tokens unchanged
-    PAD_VALUE = tokenizer.convert_tokens_to_ids(tokenizer.pad_token)
-    CLS_VALUE = tokenizer.convert_tokens_to_ids(tokenizer.cls_token)
-    MSK_VALUE = tokenizer.convert_tokens_to_ids(tokenizer.mask_token)
 
     return inputs, labels
 
 
-def mask_tokens(batch: torch.Tensor, tokenizer: PreTrainedTokenizer, masks_, args, custom_mask=None, train=None, no_mask=False) -> Tuple[torch.Tensor, torch.Tensor]:
-    """ Prepare masked tokens inputs/labels for masked language modeling: 80% MASK, 10% random, 10% original. """
-    import random
+def eligible_tokens(input_ids, special_ids):
+    eligible = torch.ones_like(input_ids, dtype=torch.bool)
+    for token_id in special_ids:
+        eligible &= input_ids != token_id
+    return eligible
 
-    if tokenizer.mask_token is None:
-        raise ValueError(
-            "This tokenizer does not have a mask token which is necessary for masked language modeling."
-            "Set 'mlm' to False in args if you want to use this tokenizer."
-        )
 
-    def get_first_occurence(array, value):
-        """ Not used
-        """
-        where = np.argwhere(array == value)
-        indices = np.full((array.shape[0]), -1)
-        for el in where:
-            if indices[el[0]] != -1:
-                continue
-            indices[el[0]] = el[1]
-        return indices, where
-
-    def get_first_occurence_array(array, value):
-        for idx, el in enumerate(array):
-            if el == value:
-                break
-        return idx
-
-    PAD_VALUE = tokenizer.convert_tokens_to_ids(tokenizer.pad_token)
-    MSK_VALUE = tokenizer.convert_tokens_to_ids(tokenizer.mask_token)
-
-    inputs = batch.clone()
-    labels = inputs.clone()
-
-    masks = copy.deepcopy(masks_)
-
-    for msk in masks:
-        msk['mask'] = [False] + msk['mask'] + [False]
-        #always mask first element
-        if no_mask==False:
-            msk['mask'][1] = True
-
-    # We sample a few tokens in each sequence for masked-LM training
-    # (with probability args.mlm_probability defaults to 0.15 in Bert/RoBERTa)
-    probability_matrix = torch.full(labels.shape, args.mlm_probability)
-    special_tokens_mask = [
-        tokenizer.get_special_tokens_mask(val, already_has_special_tokens=True) for val in labels.tolist()
-    ]
-    probability_matrix.masked_fill_(torch.tensor(special_tokens_mask, dtype=torch.bool), value=0.0)
-    if tokenizer._pad_token is not None:
-        padding_mask = labels.eq(tokenizer.pad_token_id)
-        probability_matrix.masked_fill_(padding_mask, value=0.0)
-
-    batch_size = labels.shape[0]
-    # batch_element = 0
-
-    def find_viable_masks(masklist, first_pad_idx):
-        viable_masks = []
-        for msk in masklist:
-            for idx, el in enumerate(msk['mask']):
-                if idx >= first_pad_idx:
-                    break
-                if el == True:
-                    viable_masks.append(msk)
-                    break
-        return viable_masks
-
-    if custom_mask is None:
-        viable_masks = masks
-
-        max_labels = len(viable_masks)
-        choice = random.randint(0, max_labels-1)
-
-        picked_mask = viable_masks[choice]['mask']
-        picked_label = [viable_masks[choice]['label']]
-
-        first_mask = picked_mask
-
-        masked_indices = torch.Tensor(first_mask).unsqueeze(0).bool()
-
-        clf_labels = torch.Tensor(picked_label).unsqueeze(0)
-
-        while(masked_indices.shape[0] < batch_size):
-            choice = random.randint(0, max_labels-1)
-
-            picked_mask = viable_masks[choice]['mask']
-            picked_label = [viable_masks[choice]['label']]
-
-            new_mask = picked_mask
-
-            new_mask = torch.Tensor(new_mask).unsqueeze(0).bool()
-            new_label = torch.Tensor(picked_label).unsqueeze(0)
-
-            masked_indices = torch.cat((masked_indices, new_mask))
-            clf_labels = torch.cat((clf_labels, new_label))
-
-        labels[~masked_indices] = -100  # We only compute loss on masked tokens
-
+@lru_cache(maxsize=1024)
+def length_patterns(length, count, fraction, seed):
+    """Predefine a deterministic, one-to-one codebook for each eligible length."""
+    size = min(length, max(1, int(length * fraction + 0.5)))
+    possibilities = math.comb(length, size)
+    rng = random.Random(f"{seed}:{length}")
+    labels = rng.sample(range(count), min(count, possibilities))
+    if possibilities <= count:
+        patterns = list(itertools.combinations(range(length), size))
+        rng.shuffle(patterns)
     else:
-        picked_mask = [False] + custom_mask['mask'] + [False]
-        #always mask first element
-        if no_mask == False:
-            picked_mask[1] = True
+        patterns = []
+        seen = set()
+        while len(patterns) < count:
+            positions = tuple(sorted(rng.sample(range(length), size)))
+            if positions not in seen:
+                patterns.append(positions)
+                seen.add(positions)
+    return tuple(zip(labels, patterns))
 
-        picked_label = [custom_mask['label']]
-        first_mask = picked_mask
 
-        masked_indices = torch.Tensor(first_mask).unsqueeze(0).bool()
-        clf_labels = torch.Tensor(picked_label).unsqueeze(0)
+def rmd_loss(logits, labels):
+    # A single feasible pattern carries no classification information.
+    return F.cross_entropy(logits, labels, reduction="sum") / labels.ne(-100).sum().clamp_min(1)
 
-        while(masked_indices.shape[0] < batch_size):
-            new_mask = picked_mask
 
-            new_mask = torch.Tensor(new_mask).unsqueeze(0).bool()
-            new_label = torch.Tensor(picked_label).unsqueeze(0)
+def mask_tokens(batch, tokenizer, masks_, args, custom_mask=None, train=None, no_mask=False):
+    """DATE corruption. RMD labels identify requested patterns, RTD tracks actual changes."""
+    eligible = eligible_tokens(batch, tokenizer.all_special_ids)
+    selected = torch.zeros_like(eligible)
+    classes = torch.full((len(batch), 1), -100, dtype=torch.long, device=batch.device)
+    fixed = getattr(args, "masking", "corrected") == "fixed"
+    for row, valid in enumerate(eligible):
+        positions = valid.nonzero(as_tuple=True)[0]
+        length = len(positions)
+        if no_mask or not length:
+            continue
+        if custom_mask is not None or fixed:
+            pattern = custom_mask if custom_mask is not None else random.choice(masks_)
+            # Reproduction ablation: project the original pattern and force the first token.
+            bits = torch.tensor(pattern["mask"], dtype=torch.bool, device=batch.device)
+            selected[row, 1:1 + len(bits)] = bits[:batch.shape[1] - 1]
+            if fixed and custom_mask is None:
+                selected[row, positions[0]] = True
+            selected[row] &= valid
+            classes[row] = pattern["label"]
+        elif length == len(masks_[0]["mask"]) and len(masks_) > 1:
+            pattern = random.choice(masks_)
+            selected[row, positions] = torch.tensor(pattern["mask"], device=batch.device)
+            classes[row] = pattern["label"]
+        else:
+            fraction = getattr(args, "mask_fraction", sum(masks_[0]["mask"]) / len(masks_[0]["mask"]))
+            patterns = length_patterns(length, len(masks_), fraction, getattr(args, "mask_seed", 42))
+            label, indices = random.choice(patterns)
+            selected[row, positions[list(indices)]] = True
+            if len(patterns) > 1:
+                classes[row] = label
 
-            masked_indices = torch.cat((masked_indices, new_mask))
-            clf_labels = torch.cat((clf_labels, new_label))
-
-        labels[~masked_indices] = -100  # We only compute loss on masked tokens
-
-    indices_replaced = torch.bernoulli(torch.full(labels.shape, 1.)).bool() & masked_indices
-
-    pad_idx = np.nonzero(inputs.numpy() == PAD_VALUE)
-    inputs[indices_replaced] = tokenizer.convert_tokens_to_ids(tokenizer.mask_token)
-    inputs[pad_idx] = PAD_VALUE
-    labels[pad_idx] = -100
-
-    return inputs, labels, clf_labels
+    labels = batch.masked_fill(~selected, -100)
+    return batch.masked_fill(selected, tokenizer.mask_token_id), labels, classes
 
 
 def mask_tokens_multiple(batch: torch.Tensor, tokenizer: PreTrainedTokenizer, masks_, args, custom_mask=None, train=None, mask_ablation=None) -> Tuple[torch.Tensor, torch.Tensor]:
     """ Prepare masked tokens inputs/labels for masked language modeling: 80% MASK, 10% random, 10% original. """
     masks = []
     for maskset in masks_:
-        inputs, labels, labels_clf = mask_tokens(batch, tokenizer, maskset, args, train=True, mask_ablation=None)
+        inputs, labels, labels_clf = mask_tokens(batch, tokenizer, maskset, args, train=True)
         masks.append((inputs, labels, labels_clf))
     return masks
 

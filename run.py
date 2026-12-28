@@ -38,8 +38,14 @@ def summarize(base):
 
 
 def main():
+    if sys.argv[1:2] == ["saroco"]:
+        os.chdir(Path(__file__).resolve().parent)
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(Path.cwd()), str(Path("simpletransformers").resolve())]))
+        command = [sys.executable, "-u", "experiments/train_ag.py", "--dataset", "saroco", *sys.argv[2:]]
+        raise SystemExit(subprocess.call(command, env=env))
+
     parser = argparse.ArgumentParser()
-    parser.add_argument("dataset", nargs="?", choices=CLASSES)
+    parser.add_argument("dataset", nargs="?", choices=[*CLASSES, "saroco"])
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--all", action="store_true")
     selection.add_argument("--agnews", action="store_true")

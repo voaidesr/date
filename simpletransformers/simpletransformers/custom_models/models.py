@@ -486,7 +486,7 @@ class ElectraDiscriminatorPredictions(nn.Module):
     def forward(self, discriminator_hidden_states):
         hidden_states = self.dense(discriminator_hidden_states)
         hidden_states = get_activation(self.config.hidden_act)(hidden_states)
-        logits = self.dense_prediction(hidden_states).squeeze()
+        logits = self.dense_prediction(hidden_states).squeeze(-1)
 
         return logits
 
@@ -537,6 +537,7 @@ class ElectraForPreTraining(ElectraPreTrainedModel):
         inputs_embeds=None,
         labels=None,
         output_attentions=None,
+        loss_mask=None,
     ):
         r"""
         labels (``torch.LongTensor`` of shape ``(batch_size, sequence_length)``, `optional`, defaults to :obj:`None`):
@@ -584,14 +585,12 @@ class ElectraForPreTraining(ElectraPreTrainedModel):
         rtd_output = logits
 
         if labels is not None:
-            loss_fct = nn.BCEWithLogitsLoss()
-            if attention_mask is not None:
-                active_loss = attention_mask.view(-1, discriminator_sequence_output.shape[1]) == 1
-                active_logits = logits.view(-1, discriminator_sequence_output.shape[1])[active_loss]
-                active_labels = labels[active_loss]
-                loss = loss_fct(active_logits, active_labels.float())
-            else:
-                loss = loss_fct(logits.view(-1, discriminator_sequence_output.shape[1]), labels.float())
+            active = attention_mask.bool() if attention_mask is not None else torch.ones_like(labels, dtype=torch.bool)
+            if loss_mask is not None:
+                active = active & loss_mask
+            loss = F.binary_cross_entropy_with_logits(
+                logits[active], labels[active].float(), reduction="sum"
+            ) / active.sum().clamp_min(1)
 
         if not ("vanilla_electra" in self.extra_args and self.extra_args["vanilla_electra"] != False):
             return (rmd_output, loss, representations, rtd_output)  # (loss), scores, (hidden_states), (attentions)
@@ -614,6 +613,10 @@ class ElectraForLanguageModelingModel(PreTrainedModel):
             discriminator_config = config
         self.discriminator_model = ElectraForPreTraining(discriminator_config, output_size=output_size, extra_args=self.extra_args)
         self.vocab_size = generator_config.vocab_size
+        self.special_ids = set(extra_args["special_token_ids"])
+        self.register_buffer("replacement_ids", torch.tensor([
+            token for token in range(self.vocab_size) if token not in self.special_ids
+        ]), persistent=False)
         if kwargs.get("tie_generator_and_discriminator_embeddings", True):
             self.tie_generator_and_discriminator_embeddings()
         if "random_generator" in kwargs:
@@ -630,59 +633,48 @@ class ElectraForLanguageModelingModel(PreTrainedModel):
         gen_embeddings.token_type_embeddings.weight = disc_embeddings.token_type_embeddings.weight
 
     def forward(self, inputs, masked_lm_labels, attention_mask=None, token_type_ids=None, replace_tokens=True):
+        if attention_mask is None:
+            attention_mask = inputs.ne(self.discriminator_model.config.pad_token_id)
+        original = torch.where(masked_lm_labels != -100, masked_lm_labels, inputs)
+        eligible = attention_mask.bool()
+        for token_id in self.special_ids:
+            eligible = eligible & original.ne(token_id)
+
         d_inputs = inputs.clone()
-
+        g_loss, g_scores = None, None
         if replace_tokens:
-            g_out = self.generator_model(
-                inputs, masked_lm_labels=masked_lm_labels, attention_mask=attention_mask, token_type_ids=token_type_ids
-            )
-
-            sample_probs = torch.softmax(g_out[1], dim=-1, dtype=torch.float32)
-            sample_probs = sample_probs.view(-1, self.vocab_size)
-
-            sampled_tokens = torch.multinomial(sample_probs, 1).view(-1)
-            sampled_tokens = sampled_tokens.view(d_inputs.shape[0], -1)
-
+            mask = masked_lm_labels.ne(-100) & eligible
             if self.random_generator:
-                sampled_tokens = torch.randint(5, self.vocab_size-1, sampled_tokens.shape)
-                sampled_tokens = sampled_tokens.to(inputs.device)
-
-            # labels have a -100 value to mask out loss from unchanged tokens.
-            mask = masked_lm_labels.ne(-100)
-
-            # replace the masked out tokens of the input with the generator predictions.
-            d_inputs[mask] = sampled_tokens[mask]
-
-            # turn mask into new target labels.  1 (True) for corrupted, 0 otherwise.
-            # if the prediction was correct, mark it as uncorrupted.
-            correct_preds = sampled_tokens == masked_lm_labels
-            d_labels = mask.long()
-            d_labels[correct_preds] = 0
-        else:
-            # no element is corrupted
-            d_labels = torch.zeros_like(masked_lm_labels)
+                # The random generator has no MLM objective or vocabulary logits.
+                g_loss = torch.zeros((), device=inputs.device)
+                draws = torch.randint(len(self.replacement_ids), (int(mask.sum()),), device=inputs.device)
+                sampled = self.replacement_ids[draws]
+            else:
+                g_scores = self.generator_model(
+                    inputs, attention_mask=attention_mask, token_type_ids=token_type_ids
+                )[0]
+                g_loss = F.cross_entropy(
+                    g_scores[mask], original[mask], reduction="sum"
+                ) / mask.sum().clamp_min(1)
+                logits = g_scores[mask].index_select(-1, self.replacement_ids)
+                draws = torch.multinomial(logits.float().softmax(-1), 1).flatten()
+                sampled = self.replacement_ids[draws]
+            d_inputs[mask] = sampled
+        # A sampled token equal to the original is an RTD negative.
+        d_labels = (d_inputs.ne(original) & eligible).long()
 
         # run token classification, predict whether each token was corrupted.
         output = self.discriminator_model(
-            d_inputs, labels=d_labels, attention_mask=attention_mask, token_type_ids=token_type_ids
+            d_inputs, labels=d_labels, attention_mask=attention_mask, token_type_ids=token_type_ids, loss_mask=eligible
         )
 
         if not ("vanilla_electra" in self.extra_args and self.extra_args["vanilla_electra"] != False):
             d_out, d_loss, representations, rtd_out = output
-            if replace_tokens:
-                g_loss = g_out[0]
-                g_scores = g_out[1]
-            else:
-                g_loss = None
-                g_scores = None
             d_scores = d_out #useless?
 
             return g_loss, g_scores, d_out, d_inputs, d_loss, d_scores, d_labels, representations, rtd_out
         else:
             d_loss, representations, rtd_out = output
-            g_loss = g_out[0]
-            # d_loss = output_electra[0]
-            g_scores = g_out[1]
 
             return g_loss, g_scores, d_inputs, d_loss, d_labels, representations, rtd_out
 

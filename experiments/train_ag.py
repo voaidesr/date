@@ -8,6 +8,7 @@ import logging
 import os
 import pickle as pkl
 import signal
+import sys
 from datetime import datetime
 
 from simpletransformers.language_modeling import LanguageModelingModel
@@ -59,13 +60,16 @@ parser.add_argument('--mlm_lr_ratio', type=float, default=1)
 parser.add_argument('--contamination', type=float, default=0)
 parser.add_argument('--dump_histogram', type=float, default=0)
 
-parser.add_argument("--dataset", choices=["ag", "20ng"], default="ag")
+parser.add_argument("--dataset", choices=["ag", "20ng", "saroco"], default="ag")
 parser.add_argument("--seed", type=int, default=42)
 parser.add_argument("--output", default="runs")
 parser.add_argument("--steps", type=int, default=-1)
 parser.add_argument("--smoke", action="store_true")
 parser.add_argument("--cpu", action="store_true")
 parser.add_argument("--resume", action="store_true")
+if "saroco" in sys.argv or "--dataset=saroco" in sys.argv:
+    from saroco import add_arguments, run
+    add_arguments(parser)
 args = parser.parse_args()
 if args.seed < 1 or args.seed >= 2**32:
     parser.error("seed must be between 1 and 4294967295")
@@ -107,8 +111,11 @@ mlm_lr_ratio = args.mlm_lr_ratio
 contamination = args.contamination
 dump_histogram = args.dump_histogram
 
-classes = ["business", "sci", "sports", "world"] if args.dataset == "ag" else [
-    "comp", "rec", "sci", "misc", "pol", "rel"]
+classes = {
+    "ag": ["business", "sci", "sports", "world"],
+    "20ng": ["comp", "rec", "sci", "misc", "pol", "rel"],
+    "saroco": ["regular"],
+}[args.dataset]
 if not 1 <= subset <= len(classes):
     parser.error("invalid subset")
 subset = [classes[subset - 1]]
@@ -116,7 +123,11 @@ if args.dataset == "ag":
     with open(Path(__file__).with_name("pseudo_labels128_p50.pkl"), "rb") as fp:
         masks_ = pkl.load(fp)
 else:
-    masks_ = generate(seq_len, masks, mask_prob / 100, random.Random(42))
+    length = seq_len - 2 if args.dataset == "saroco" else seq_len
+    try:
+        masks_ = generate(length, masks, mask_prob / 100, random.Random(getattr(args, "mask_seed", 42)))
+    except ValueError as error:
+        parser.error(str(error))
 
 def run_exps():
     logging.basicConfig(level=logging.WARNING)
@@ -156,8 +167,8 @@ def run_exps():
         "train_batch_size": train_batch_size,
         "eval_batch_size": eval_batch_size,
         "gradient_accumulation_steps": 1,
-        "block_size": seq_len + 2,
-        "max_seq_length": seq_len + 2,
+        "block_size": seq_len if args.dataset == "saroco" else seq_len + 2,
+        "max_seq_length": seq_len if args.dataset == "saroco" else seq_len + 2,
         "dataset_type": "simple",
         "logging_steps": 500,
         "evaluate_during_training": True,
@@ -167,7 +178,6 @@ def run_exps():
         "evaluate_during_training_verbose": True,
         "use_cached_eval_features": True,
         "sliding_window": True,
-        "vocab_size": 52000,
         "eval_anomalies": True,
         "random_generator": random_generator,
         "use_rtd_loss": True,
@@ -182,7 +192,6 @@ def run_exps():
         "subset_name": subset[0],
         "extract_repr": 0,
         "train_document": True,
-        "tokenizer_name": "bert-base-uncased",
         "tensorboard_dir": f'{tensorboard_dir}/{exp_prefix}/{run_name}',
         "extract_reps": extract_reps,
         "weight_decay": weight_decay,
@@ -202,6 +211,10 @@ def run_exps():
         },
         "mlm_lr_ratio": mlm_lr_ratio,
     }
+
+    if args.dataset == "saroco":
+        run(args, train_args, masks_, sched_params)
+        return
 
     for subset_r in subset:
 

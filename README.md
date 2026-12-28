@@ -15,6 +15,8 @@ Leveraging deep learning models for Anomaly Detection (AD) has seen widespread u
  
 This repo contains the official implementation of DATE.
 
+The [SaRoCo experiment guide](SAROCO.md) covers Romanian satire detection, masking changes, validation and GPU launch commands. The [Colab notebook](SaRoCo.ipynb) runs a smoke test by default.
+
 # Please refer to it as:
 ```
 @InProceedings{date-manolache-2021,
