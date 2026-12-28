@@ -53,17 +53,11 @@ For matched headline and body comparisons, intersect the two score CSVs on `inde
 
 ## RunPod
 
-Use a Linux x86-64 GPU pod with persistent storage at `/workspace`. From the local checkout, create a bundle if the branch is unpublished and upload it to `/workspace/date.bundle`.
-
-```bash
-git bundle create /tmp/date.bundle extension/saroco
-```
-
-On the pod, set up the checkout and run the smoke test.
+Use a Linux x86-64 GPU pod with persistent storage at `/workspace`. Set up the checkout and run the smoke test.
 
 ```bash
 cd /workspace
-git clone --branch extension/saroco --single-branch /workspace/date.bundle date
+git clone --branch extension/saroco --single-branch https://github.com/voaidesr/date.git date
 cd date
 python -m pip install uv==0.14.0
 uv python install 3.10
@@ -74,11 +68,11 @@ uv run --locked python datasets/saroco.py
 uv run --locked python run.py saroco --smoke
 ```
 
-For a published branch, use `https://github.com/voaidesr/date.git` as the clone source. All commands in the experiment section use the persistent `/workspace/date/runs` directory by default. Change it with `--output /workspace/date-runs`. Repeat the same arguments after interruption.
+All commands in the experiment section use the persistent `/workspace/date/runs` directory by default. Change it with `--output /workspace/date-runs`. Repeat the same arguments after interruption.
 
 ## Colab
 
-Open [SaRoCo.ipynb](SaRoCo.ipynb) in Colab, select a GPU runtime and run all cells. When prompted, select the local `date.bundle` created above. The notebook clones `extension/saroco` from the bundle. This works with an unpublished branch. If you already uploaded the bundle to `/content/date.bundle`, the notebook uses that copy. For a published branch, set `SOURCE = "https://github.com/voaidesr/date.git"`.
+Open [SaRoCo.ipynb](SaRoCo.ipynb) in Colab, select a GPU runtime and run all cells. The notebook clones `extension/saroco` from GitHub and pulls updates on subsequent runs.
 
 The first cell installs the locked environment. The second checks CUDA, prepares SaRoCo and runs the two-update smoke test. The last launches the full 5,000-step regular-body experiment and evaluates the final checkpoint on the test split. For validation only, remove `"--test"` from the last cell.
 
